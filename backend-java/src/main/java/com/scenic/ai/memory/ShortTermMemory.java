@@ -287,24 +287,67 @@ public class ShortTermMemory {
         return drained;
     }
 
+    /**
+     * 写入会话摘要：**先落库，再写缓存**（2026-11-09 改为双写）。
+     *
+     * <p>顺序不能反：MySQL 成功、Redis 失败时，24h 后还能从库里恢复；
+     * 反过来则是「缓存里有值、库里没有」—— 缓存一过期，摘要永久丢失。
+     *
+     * <p>为什么摘要是「累积重写」：每次滑窗溢出都把「旧摘要 + 新移出的消息」
+     * 交给模型重写一份，覆盖旧值。所以这里只需要一次 upsert，没有版本链。
+     */
     public void setSummary(String sessionId, String summary) {
+        if (sessionId == null || sessionId.isBlank() || summary == null || summary.isBlank()) {
+            return;
+        }
+        boolean persisted = historyStore.saveSummary(sessionId, summary);
         try {
             redis.opsForValue().set(String.format(SUMMARY_KEY, sessionId), summary, TTL);
         } catch (Exception e) {
             RedisShortCircuitException.rethrowIf(e);   // 短路必须冒泡，不能被降级逻辑吞掉
-            log.warn("写入会话摘要失败: {}", e.getMessage());
+            log.warn("摘要写 Redis 失败（已落库，下次读取会回源）: {}", e.getMessage());
+        }
+        if (!persisted) {
+            log.warn("摘要未落库，24h 后可能丢失（Redis 里仍有临时副本）");
         }
     }
 
+    /**
+     * 读会话摘要：Redis 未命中则回源 MySQL 并回填。
+     *
+     * <p>这是「聊了 30 轮、三天后回来还记得前 20 轮」的关键 ——
+     * 摘要原先只在 Redis，24h 后与短期记忆一起消失。
+     *
+     * <p>D19 的老问题顺带解决了：原先 Redis 读失败会返回 null，
+     * {@code summarize()} 以为「没有旧摘要」于是覆盖写，历史摘要就丢了。
+     * 现在读失败会去库里拿，拿不到才是真的没有。
+     */
     public String summary(String sessionId) {
-        try {
-            return redis.opsForValue().get(String.format(SUMMARY_KEY, sessionId));
-        } catch (Exception e) {
-            RedisShortCircuitException.rethrowIf(e);   // 短路必须冒泡，不能被降级逻辑吞掉
-            // D19：null 表示「没有摘要」，同样不能把「读失败」混进去 ——
-            // 读失败会让 summarize() 以为没有旧摘要，于是覆盖写，历史摘要就丢了。
-            log.warn("会话摘要读取失败（按无摘要处理，可能导致摘要被覆盖）: {}", e.getMessage());
+        if (sessionId == null || sessionId.isBlank()) {
             return null;
         }
+        String key = String.format(SUMMARY_KEY, sessionId);
+        try {
+            String cached = redis.opsForValue().get(key);
+            if (cached != null && !cached.isBlank()) {
+                return cached;
+            }
+        } catch (Exception e) {
+            RedisShortCircuitException.rethrowIf(e);   // 短路必须冒泡，不能被降级逻辑吞掉
+            log.warn("会话摘要读 Redis 失败，改读数据库: {}", e.getMessage());
+        }
+
+        String fromDb = historyStore.loadSummary(sessionId);
+        if (fromDb == null) {
+            return null;
+        }
+        try {
+            redis.opsForValue().set(key, fromDb, TTL);
+            log.info("[MEMORY] 会话摘要从数据库恢复（{} 字）", fromDb.length());
+        } catch (Exception e) {
+            RedisShortCircuitException.rethrowIf(e);
+            log.warn("摘要回填 Redis 失败（本次直接用数据库结果）: {}", e.getMessage());
+        }
+        return fromDb;
     }
 }

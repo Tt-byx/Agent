@@ -56,6 +56,18 @@ CREATE TABLE IF NOT EXISTS `conversation` (
     KEY `idx_user_id` (`user_id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='对话会话表';
 
+-- ========== 3.1 会话摘要表（2026-11-09 新增）==========
+-- 摘要是「Redis 热缓存 + MySQL 持久底座」里的持久层：
+-- 缓存 24h 过期后从这里恢复，否则长会话三天后回来只剩最近 10 轮。
+-- 单独建表而不是给 conversation 加列 —— MySQL 8 的 ADD COLUMN 不支持
+-- IF NOT EXISTS，加列无法幂等重跑；CREATE TABLE IF NOT EXISTS 可以。
+CREATE TABLE IF NOT EXISTS `conversation_summary` (
+    `session_id` VARCHAR(64) NOT NULL COMMENT '会话ID（一个会话一份摘要）',
+    `summary`    TEXT        NOT NULL COMMENT '累积摘要：每次滑窗溢出后基于旧摘要 + 新消息重写',
+    `updated_at` DATETIME    NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    PRIMARY KEY (`session_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='会话摘要（真相源，Redis 只是缓存）';
+
 -- ========== 4. 聊天消息表 ==========
 CREATE TABLE IF NOT EXISTS `chat_message` (
     `id`              BIGINT   NOT NULL AUTO_INCREMENT COMMENT '主键',

@@ -34,6 +34,16 @@ sleep 28 && curl -s http://localhost:10088/api/system/health
 | `verify_long.py` | 20 轮对话：token 是否线性累积、第 20 轮能否回溯第 1 轮 | ~120s |
 | `verify_trim.py` | 预算不够时裁剪是否生效（需要压低预算，见下） | ~40s |
 | `verify_cache_drain.py` | 缓存命中的轮次是否也触发 drain + 摘要（两阶段） | ~60s |
+| `verify_memory_recovery.py` | **删掉 Redis 后记忆是否从 MySQL 恢复**（记忆持久化的核心证据） | ~30s |
+| `verify_summary_persist.py` | **摘要是否落库**（跑 11 轮触发 drain，对比 Redis 与 MySQL） | ~60s |
+
+`verify_memory_recovery.py` 的做法：聊两轮 → 手动 `DEL memory:short:{sid}`
+和它的 summary key → 确认 `EXISTS=0` → 再问「我刚才问了你什么」。
+**不删 Redis 的话，测的还是「缓存命中时记得」，那是改造前本来就能做的事。**
+
+`verify_summary_persist.py` 的做法：新会话跑 11 轮（第 11 轮触发 drain）→
+等异步摘要 → 对比 `GET memory:short:{sid}:summary` 和
+`SELECT summary FROM conversation_summary`。两处一致 = 双写生效。
 
 `verify_cache_drain.py` 两个阶段：
 1. 同一问题连问 12 次（1 次真调 + 11 次命中），日志应出现「会话摘要已更新」

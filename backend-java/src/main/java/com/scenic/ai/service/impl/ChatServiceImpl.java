@@ -124,13 +124,33 @@ public class ChatServiceImpl implements ChatService {
         aiMsg.setRole("assistant");
         aiMsg.setContent(reply);
         aiMsg.setSentiment(SentimentAnalyzer.analyze(reply));
-        chatMessageMapper.insert(aiMsg);
+        // 2026-11-09 · 与流式路径对齐：MODEL_ERROR 的 answer 是统一错误话术，不落库。
+        //
+        // 原先只有流式路径有这个判断，同步路径直接 insert —— 于是「抱歉，AI 服务暂时不可用」
+        // 被当成一条真实的 AI 回答存进了 chat_message。后果有两个：
+        //   1. 用户刷新会话，历史里多一条自己从没见过的「回答」
+        //   2. 会话记忆持久化后，回源会把它**带进模型上下文** ——
+        //      模型看到自己上次答的是「服务不可用」，容易被带偏语气
+        //
+        // 这是同一条注释（上面那行「失败收口不落库」）在两条路径上只实现了一半。
+        if ("MODEL_ERROR".equals(result.stopReason())) {
+            log.warn("本轮为 MODEL_ERROR 收口，跳过 AI 回复落库（避免污染历史对话）");
+        } else {
+            chatMessageMapper.insert(aiMsg);
+        }
 
         ChatResponse response = new ChatResponse(reply, sessionId);
         if (idemKey != null) {
             // 成功：落幂等结果并释放占位锁。
             // 失败路径不落结果，锁由 TTL（默认 60s）自动过期，客户端可安全重试。
-            idempotencyStore.saveAndUnlock(idemKey, response);
+            //
+            // 2026-11-09：MODEL_ERROR 要**立刻解锁但不落结果** ——
+            // 既不能让用户重试时被 409 挡 60 秒，也不能把「服务不可用」当成幂等结果返回。
+            if ("MODEL_ERROR".equals(result.stopReason())) {
+                idempotencyStore.unlock(idemKey);
+            } else {
+                idempotencyStore.saveAndUnlock(idemKey, response);
+            }
         }
         return response;
     }
