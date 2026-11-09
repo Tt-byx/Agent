@@ -52,7 +52,11 @@ public class SemanticCache {
     private static final List<String> PERSONAL_MARKERS = List.of(
             "你的偏好", "您的偏好", "你之前", "您之前", "根据你", "根据您",
             "你提到", "您提到", "为你推荐", "为您推荐", "记住你", "记住您",
-            "你的历史", "您的历史", "你上次", "您上次");
+            "你的历史", "您的历史", "你上次", "您上次",
+            // 2026-11-09：端到端验证时漏网的具体说法。
+            // 注意这只是**第二层**兜底 —— 主防在 query 侧的 looksIdentityDependent，
+            // 因为个性化答案的措辞是无穷的，靠枚举答案里的说法永远补不完。
+            "你最喜欢", "您最喜欢", "你告诉过我", "您告诉过我", "你刚说", "您刚说");
 
     /**
      * 2026-10-29（D03）· 时效性内容标记：命中任一即不缓存。
@@ -150,6 +154,33 @@ public class SemanticCache {
     private static final int SHORT_QUERY_CHARS = 6;
 
     /**
+     * 第一人称标记（2026-11-09 新增）。
+     *
+     * <p><b>为什么加在 query 侧而不是答案侧</b>：原来的 {@link #PERSONAL_MARKERS} 检查**答案**
+     * 里有没有「你的偏好」「你之前」这类固定说法。但个性化的表达是无穷的 ——
+     * 端到端验证时出现了这样一条：
+     *
+     * <pre>
+     * 问：我最喜欢什么颜色？
+     * 答：您最喜欢的颜色是蓝色，这个我记着呢。
+     * </pre>
+     *
+     * <p>这条答案不含任何 PERSONAL_MARKERS，于是被写进**全局共享**的语义缓存；
+     * 随后另一个身份、另一个会话的游客问同一句话，向量相似度 1.000 直接命中，
+     * 拿到了别人的偏好 —— 既是错答，也是隐私泄漏。
+     *
+     * <p>判断依据放到 query 侧就简单可靠了：**问句里有第一人称，答案就必然依赖提问者身份**。
+     * 「门票多少钱」不含第一人称，照常缓存；「我最喜欢什么颜色」「我叫什么」直接跳过。
+     *
+     * <p><b>代价</b>：像「我想去灵山玩两天」这种其实通用的问法也会被跳过，损失一些命中率。
+     * 这是有意的取舍 —— 缓存未命中的代价是多一次模型调用，
+     * 缓存污染的代价是**把甲的信息发给乙**。方向必须偏保守。
+     */
+    private static final List<String> FIRST_PERSON_MARKERS = List.of(
+            "我", "咱", "俺", "本人"
+    );
+
+    /**
      * 判断 query 是否「依赖上下文」——含指代词，或是过短的省略式追问。
      *
      * <p>这类 query 的答案绑定当前会话的上下文，**不能作为跨会话共享的缓存键**。
@@ -176,6 +207,29 @@ public class SemanticCache {
                 }
             }
             return true;            // 短且无主题词，例如「多少钱」
+        }
+        return false;
+    }
+
+    /**
+     * 判断 query 是否「依赖提问者身份」——含第一人称的，答案只对这个人成立。
+     *
+     * <p>与 {@link #looksContextDependent} 的区别：那个防的是「指向哪个实体」（它/那个），
+     * 这个防的是「属于谁的信息」（我/咱）。两者都会让缓存键失去唯一性，但泄露的东西不同：
+     * 前者给出错误对象，后者给出**别人的私有信息**。
+     */
+    static boolean looksIdentityDependent(String query) {
+        if (query == null) {
+            return false;
+        }
+        String q = query.strip();
+        if (q.isEmpty()) {
+            return false;
+        }
+        for (String marker : FIRST_PERSON_MARKERS) {
+            if (q.contains(marker)) {
+                return true;
+            }
         }
         return false;
     }
@@ -223,6 +277,13 @@ public class SemanticCache {
             log.debug("[CACHE] query 依赖上下文，跳过缓存查询：{}", abbreviate(query));
             return Optional.empty();
         }
+        // 2026-11-09（端到端验证发现）：第一人称问题不做缓存查询。
+        // 「我最喜欢什么颜色」的答案只对提问者成立，命中别人写的答案 = 隐私泄漏 + 错答。
+        // 实测这一条穿过了原有的 looksPersonalized 答案侧检查（它只认「你的偏好」这类固定说法）。
+        if (looksIdentityDependent(query)) {
+            log.debug("[CACHE] query 含第一人称，答案可能因人而异，跳过缓存查询：{}", abbreviate(query));
+            return Optional.empty();
+        }
         try {
             List<EmbeddingMatch<TextSegment>> matches = store.search(
                     EmbeddingSearchRequest.builder()
@@ -264,6 +325,12 @@ public class SemanticCache {
         // 写进去就是给下一个问「它用了多少铜」的人埋雷 —— 他会拿到本轮对象的答案。
         if (looksContextDependent(query)) {
             log.info("[CACHE] query 依赖上下文（含指代/过短），跳过缓存写入：{}", abbreviate(query));
+            return;
+        }
+        // 2026-11-09：第一人称问题不写缓存。
+        // 写进去就是把「某人的偏好」当成公共知识发给下一个提问者。
+        if (looksIdentityDependent(query)) {
+            log.info("[CACHE] query 含第一人称，答案只对提问者成立，跳过缓存写入：{}", abbreviate(query));
             return;
         }
         if (looksPersonalized(answer)) {
