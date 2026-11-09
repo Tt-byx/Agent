@@ -109,7 +109,7 @@ public class ChatServiceImpl implements ChatService {
 
         // 3. 交给 Agent：默认单 Agent（ReAct）；开启 agent.multi 后走 Supervisor 编排
         //    Wave 0：隔离键不再信任客户端声明的 visitorId，见 resolveMemoryKey
-        String memoryKey = resolveMemoryKey(request, sessionId);
+        String memoryKey = resolveMemoryKey(request);
         AgentLoop.Result result = multiAgentOrchestrator.isEnabled()
                 ? multiAgentOrchestrator.orchestrate(sessionId, memoryKey, request.getMessage())
                 : agentLoop.run(sessionId, memoryKey, request.getMessage());
@@ -170,7 +170,7 @@ public class ChatServiceImpl implements ChatService {
         userMsg.setSentiment(SentimentAnalyzer.analyze(request.getMessage()));
         chatMessageMapper.insert(userMsg);
 
-        String memoryKey = resolveMemoryKey(request, sessionId);
+        String memoryKey = resolveMemoryKey(request);
         // Wave 5 补漏：会话确定后立刻把 sessionId 下发给前端，
         // 否则前端拿不到它，无法把后续消息归到同一会话（详见 StreamSink#onSession）。
         sink.onSession(sessionId);
@@ -249,15 +249,23 @@ public class ChatServiceImpl implements ChatService {
     /**
      * Wave 0 · 隔离键解析（修 B5：原先直接采用客户端声明的 visitorId，可伪造读他人长期记忆）。
      *
-     * 三级策略：
+     * 两级策略（2026-11-09 删掉原第三级）：
      *   1. 已登录 → user:{id}，**完全忽略**客户端声明；
      *   2. 游客 → 只认服务端签发凭证（/api/auth/guest）里的 visitorId；
-     *   3. 无有效凭证 → 退化为会话级隔离：拿不到跨会话记忆，但**也读不到别人的数据**（安全默认）。
+     *   3. 无有效身份 → **返回 null，长期记忆关闭**。
+     *
+     * <p>原第三级是「退化为 sessionId，记忆只在本会话内有效」。删掉的理由：
+     * sessionId 是 ChatRequest 里的客户端字段（只做字符集校验，谁都能填），
+     * 而匿名会话的 user_id 为 null、归属检查直接放行 —— 于是「指定别人的 sessionId」
+     * 就能读到对方会话写下的偏好，和 B5 是同一类问题。
+     * 何况它写进去基本也读不到（前端只存内存、服务端每次新 UUID），纯属白烧 embedding。
+     *
+     * <p>短期记忆与摘要仍按 sessionId 读写，**不受影响**；删的只是跨会话偏好。
      *
      * <p>2026-10-29（D05）：判断逻辑下沉到 {@link IdentityResolver}，与限流链路共用同一份实现 ——
      * 否则「记忆链路不信 visitorId、限流链路信 visitorId」这种不一致还会再长出来。
      */
-    private String resolveMemoryKey(ChatRequest request, String sessionId) {
-        return identityResolver.memoryKey(request.getVisitorToken(), sessionId);
+    private String resolveMemoryKey(ChatRequest request) {
+        return identityResolver.memoryKey(request.getVisitorToken());
     }
 }

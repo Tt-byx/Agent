@@ -57,11 +57,38 @@ public class IdentityResolver {
         }
 
         /**
-         * 长期记忆归属键。
+         * 长期记忆归属键；**无可信身份时返回 {@code null}，表示长期记忆不可用**。
          *
-         * @param fallback 无可信身份时的退化键（调用方传 sessionId，即「记忆只在本会话内有效」）
+         * <h3>2026-11-09 · 删掉「退化为 sessionId」这一级</h3>
+         *
+         * <p>原实现是三级：{@code user:{id}} → {@code guest-xxx} → {@code fallback}（传 sessionId）。
+         * 第三级有三个问题，其中第一个是致命的：
+         *
+         * <ol>
+         *   <li><b>违反本类的核心原则</b>：{@code sessionId} 是 {@code ChatRequest} 里的客户端字段，
+         *       只做字符集校验，任何人都能填。而本类开篇写的是「客户端能写的字段是『声明』，
+         *       不是身份」。再加上匿名会话的 {@code user_id} 为 null、
+         *       {@code assertConversationOwnership} 遇到无主会话直接放行，
+         *       于是「指定别人的 sessionId」就成了一条读取他人匿名会话偏好的通道。</li>
+         *   <li><b>写了也读不到</b>：前端 sessionId 只存内存（{@code stores/chat.js} 里是
+         *       {@code ref(null)}），刷新即丢；客户端不传时服务端每次生成新 UUID。
+         *       写进这个键的偏好下次基本召回不到，等于白烧一次 embedding 调用。</li>
+         *   <li><b>与限流/幂等的约定不一致</b>：{@link #rateLimitKey()} 无身份时返回 null
+         *       由调用方退 IP，{@link #idempotencyScope()} 无身份时返回 null 表示「放弃幂等」
+         *       （D17 明确要求：null 绝不能退化到某个共享默认值）。只有记忆还留着 fallback。</li>
+         * </ol>
+         *
+         * <p><b>为什么直接删签名上的参数，而不是留着参数但忽略它</b>：
+         * 留着参数，将来还会有人传一个「看着挺合理」的客户端可写值进来 —— 加注释拦不住。
+         * 把参数删掉，调用方在编译期就不可能再把这个值塞进来。
+         *
+         * <p><b>降级行为</b>：返回 null 后，{@code LongTermMemory.remember/recall} 的入口守卫
+         * 会直接返回（不写不读），{@code MemoryTools} 会明确提示「无法识别游客身份」。
+         * <b>短期记忆与摘要按 sessionId 读写，完全不受影响</b> —— 删的只是跨会话偏好。
+         *
+         * @return {@code user:{id}} / 裸 {@code guest-xxx} / {@code null}
          */
-        public String memoryKey(String fallback) {
+        public String memoryKey() {
             if (userId != null) {
                 return "user:" + userId;
             }
@@ -69,7 +96,7 @@ public class IdentityResolver {
                 // 保持历史格式（裸 guest-xxx），不加前缀 —— 否则存量记忆读不到
                 return visitorId;
             }
-            return fallback;
+            return null;
         }
 
         /** 内部：user:{id} / visitor:{vid} / null */
@@ -123,9 +150,14 @@ public class IdentityResolver {
         return new Identity(null, parseVisitorId(visitorToken));
     }
 
-    /** 便捷方法：一步给出长期记忆归属键（等价于 {@code resolve(token).memoryKey(fallback)}） */
-    public String memoryKey(String visitorToken, String fallback) {
-        return resolve(visitorToken).memoryKey(fallback);
+    /**
+     * 便捷方法：一步给出长期记忆归属键（等价于 {@code resolve(token).memoryKey()}）。
+     *
+     * <p>返回 null 表示「拿不到可信身份，长期记忆关闭」——
+     * 调用方不得再补一个默认值（见 {@link Identity#memoryKey()}）。
+     */
+    public String memoryKey(String visitorToken) {
+        return resolve(visitorToken).memoryKey();
     }
 
     /** 只解析游客凭证里的 visitorId，校验失败返回 null */
