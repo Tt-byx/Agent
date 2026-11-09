@@ -33,6 +33,11 @@ spring:
       pool-name: scenic-mysql
       maximum-pool-size: 10
       minimum-idle: 2
+      # 2026-11-09（缺陷 13 · IO 层超时）：默认 30 秒比工具超时 15 秒还长。
+      # 池被占满时，工具线程会先卡 30 秒去拿连接 —— 于是「工具 15 秒超时」
+      # 又变成「超时后线程继续跑」，只是卡点从 socket 挪到了连接池。
+      # 拿连接本来应该是毫秒级，3 秒已经非常宽松。
+      connection-timeout: 3000
   # 2026-11-03 新增 · Redis 超时。
   # 此前**完全没有这段配置**，用的是 Spring Boot 默认的 60 秒命令超时。
   # 实测停掉 Redis 后，第一个涉及滑窗/限流/幂等的操作要等 53 秒才失败 ——
@@ -63,6 +68,11 @@ mybatis-plus:
   configuration:
     map-underscore-to-camel-case: true
     log-impl: org.apache.ibatis.logging.stdout.StdOutImpl
+    # 2026-11-09（缺陷 13 · IO 层超时）：SQL 自身的执行上限（秒）。
+    # 这是「物理超时」—— 由 JDBC 驱动发 cancel 给数据库，而不是靠线程中断。
+    # 必须**小于** agent.tool.timeout-ms (15s)，否则工具已经放弃了，
+    # SQL 还在库里跑，占着连接和工具线程 —— 正是缺陷 8 描述的泄漏。
+    default-statement-timeout: 10
   global-config:
     db-config:
       id-type: auto
@@ -190,8 +200,27 @@ agent:
   max-tools-per-step: 4
   # Wave 1 · 单个工具的超时与有限重试
   tool:
+    # 单次工具调用的等待上限。注意这只是「调用方不再等」，
+    # 不是「任务不再跑」—— 真正的物理超时在工具内部（HTTP 8s / JDBC queryTimeout 10s）。
     timeout-ms: 15000
     max-attempts: 2
+    # 2026-11-09（缺陷 11）：超时是否重试。
+    # 默认 false 是**有意的**：超时意味着无法确认下游是否已产生副作用，
+    # 重试会让延迟翻倍，还可能重复执行。循环变量叫 attempt，但超时必须显式声明才重试。
+    retry-on-timeout: false
+    # 2026-11-09（缺陷 8）：超时后观察工具线程「还活了多久」的上限。
+    # cancel(true) 只是置中断标志，JDBC socket read 不理会它 ——
+    # 线程继续占着池里的槽位，且完全没有日志。这个观察器专门量它。
+    # 超过这个时长仍未结束 → 记 error 日志 + 指标，说明该工具缺 IO 层超时。
+    orphan-watch-ms: 60000
+    # 2026-11-09（缺陷 9 / 13）：工具线程池。
+    # 拒绝策略是 AbortPolicy（不是 CallerRuns）——
+    # CallerRuns 会在 submit 时就把任务同步跑完，future.get(15s) 立即返回、超时永不触发。
+    # 池参数做成可配置，主要是为了让「池满」这件事能被压测复现（默认 16/128 很难填满）。
+    pool:
+      core-size: 4
+      max-size: 16
+      queue-capacity: 128
   # 2026-11-09 · 上下文预算（token 口径，取代原来的 max-chars）。
   # 预算覆盖「人设 + 长期偏好 + 摘要 + 历史消息」，超出时从最旧的轮次开始整条丢弃。
   #

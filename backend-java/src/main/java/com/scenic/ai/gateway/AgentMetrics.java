@@ -154,6 +154,30 @@ public class AgentMetrics {
     }
 
     /**
+     * 2026-11-09（缺陷 8 / R15）· 工具线程「超时后被取消，却还活着」的残留时长。
+     *
+     * <p><b>为什么必须有这个数</b>：{@code future.cancel(true)} 只是把中断标志置 1，
+     * 线程理不理会取决于工具实现。JDBC 的 socket read、某些 native 调用都不响应中断 ——
+     * 于是「方法已经返回超时错误、模型已经进入下一步」的同时，
+     * 那个线程仍然卡在池子里占着槽位。整个过程**没有任何日志**。
+     *
+     * <p>池子只有 16 个槽。16 个这样的工具同时在跑，整个工具层就瘫了，
+     * 而模型看到的只是清一色的「执行超时」—— 缺失的这一层观测让泄漏永远查不出来。
+     *
+     * <p>记录口径：从「调用方放弃等待」到「线程真正结束」的毫秒数。
+     */
+    public void toolOrphaned(String toolName, long livedMillis) {
+        registry.summary("scenic.agent.tool.orphan_threads",
+                        "tool", safeTag(toolName), "unit", "ms")
+                .record(livedMillis);
+    }
+
+    /** 2026-11-09（缺陷 9）· 池满导致的快速拒绝（AbortPolicy）。这是「背压」的显式信号。 */
+    public void toolRejected(String toolName) {
+        registry.counter("scenic.agent.tool.rejected", "tool", safeTag(toolName)).increment();
+    }
+
+    /**
      * 2026-11-09（缺陷 7）· RAG 检索的「检索了几条 / 注入了几条」。
      *
      * <p><b>为什么线上要看这个</b>：{@code HybridRetriever.buildPromptContext}

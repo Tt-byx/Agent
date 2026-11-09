@@ -10,19 +10,23 @@ import dev.langchain4j.agent.tool.ToolExecutionRequest;
 import dev.langchain4j.agent.tool.ToolSpecification;
 import dev.langchain4j.agent.tool.ToolSpecifications;
 import dev.langchain4j.service.tool.DefaultToolExecutor;
+import jakarta.annotation.PreDestroy;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -34,9 +38,34 @@ import java.util.concurrent.atomic.AtomicInteger;
  *   1. **工具定义不重复写** —— 用 {@link ToolSpecifications} 从注解反射生成 schema；
  *   2. **执行异常不外抛** —— 把工具异常转成错误文本回灌给模型（P7 的「错误自纠」实现点）；
  *   3. **派生子工具箱** —— {@link #view(List)} 按名单裁剪出子集（P9 多 Agent：专家只拿到白名单内的工具）；
- *   4. **Wave 1 加固：工具级超时 + 有限重试**。
- *      原实现直接同步调用工具 —— 一个卡死的下游会把整轮对话拖到 Agent 整体超时（120s）才收口，
- *      且完全没有重试。现在每个工具跑在独立线程池里、超时即中断，可重试错误做有限次退避重试。
+ *   4. **分层超时**（2026-11-09 · 缺陷 8~13 重写）。
+ *
+ * <h3>为什么重写这一层</h3>
+ * 原实现只有一道 {@code future.get(15s)}，它保证的是「**调用方不再等**」，
+ * 而不是「**任务不再跑**」。这两件事被当成一件事之后，引出了四个连锁问题：
+ *
+ * <ul>
+ *   <li><b>缺陷 9 · CallerRunsPolicy 让超时彻底失效</b>：
+ *       池满时 {@code submit()} 会在调用线程上同步跑完整个任务，
+ *       {@code get(15s)} 拿到的是已完成的结果 —— 15 秒超时一次都不会触发。
+ *       极端情况下 Tomcat 线程被占满 60 秒。</li>
+ *   <li><b>缺陷 8 · 不可中断的工具会「超时后继续跑」</b>：
+ *       {@code cancel(true)} 只是置中断标志，JDBC socket read 这类阻塞不理会它。
+ *       线程继续占着池里的槽位，且**没有任何日志**。</li>
+ *   <li><b>缺陷 10 · 整体 120 秒管不住单步内串行工具</b>：
+ *       deadline 只在每步开头检查一次，单步 4 个工具 × 15 秒 = 60 秒，
+ *       总耗时实际能到 180 秒。</li>
+ *   <li><b>缺陷 11 · 超时不重试，但循环变量写着 attempt</b>：
+ *       意图是对的（超时无法确认下游副作用），但表达成了隐式 return，
+ *       读代码的人以为「超时会重试」。</li>
+ * </ul>
+ *
+ * <h3>现在分三层</h3>
+ * <pre>
+ *   IO 层（最可靠）   工具自带的超时：HttpRequest.timeout(8s)、JDBC queryTimeout
+ *   调用方（兜底）    get(min(单次上限, 剩余 deadline))  +  每个工具执行前检查 deadline
+ *   观测              超时后线程还活了多久 → scenic.agent.tool.orphan_threads
+ * </pre>
  *
  * **重试前提**：本项目工具都是「查询类且幂等」（查天气/算票价/查开放状态/检索知识库）。
  * 若将来加入下单、支付这类非幂等工具，必须单独标注禁止重试，否则会重复扣款。
@@ -46,34 +75,35 @@ import java.util.concurrent.atomic.AtomicInteger;
 public class AgentToolbox {
 
     private static final AtomicInteger THREAD_SEQ = new AtomicInteger();
+    private static final AtomicInteger WATCHER_SEQ = new AtomicInteger();
+
+    /**
+     * 执行资源：所有派生工具箱（{@link #view} / {@link #withTools}）**共享同一套池**，
+     * 避免每个实例各建一个池 —— 那样 P9 每派生一个专家就多 16 条线程。
+     */
+    private record ExecResources(ExecutorService defaultPool,
+                                 Map<String, ExecutorService> poolByTool,
+                                 ExecutorService orphanWatcher,
+                                 long toolTimeoutMs,
+                                 long orphanWatchMs,
+                                 int toolMaxAttempts,
+                                 boolean retryOnTimeout,
+                                 RetryPolicy retryPolicy,
+                                 AgentMetrics metrics) {}
 
     private final List<ToolSpecification> specifications;
     private final Map<String, Object> ownerByTool;
     private final List<String> toolNames;
-
-    /** 执行资源：所有派生工具箱共享同一个线程池，避免每个实例各建一个池 */
-    private final ExecutorService toolExecutor; //工具线程池（超时控制）
-    private final long toolTimeoutMs;   //单工具超时15s
-    private final int toolMaxAttempts;  //最多尝试2词
-    private final RetryPolicy retryPolicy;  //重试策略（判断哪些错误能重试）
-    private final AgentMetrics metrics; //指标上报
+    private final ExecResources res;
 
     private AgentToolbox(List<ToolSpecification> specifications,
                          Map<String, Object> ownerByTool,
                          List<String> toolNames,
-                         ExecutorService toolExecutor,
-                         long toolTimeoutMs,
-                         int toolMaxAttempts,
-                         RetryPolicy retryPolicy,
-                         AgentMetrics metrics) {
+                         ExecResources res) {
         this.specifications = List.copyOf(specifications);
         this.ownerByTool = Map.copyOf(ownerByTool);
         this.toolNames = List.copyOf(toolNames);
-        this.toolExecutor = toolExecutor;
-        this.toolTimeoutMs = toolTimeoutMs;
-        this.toolMaxAttempts = toolMaxAttempts;
-        this.retryPolicy = retryPolicy;
-        this.metrics = metrics;
+        this.res = res;
     }
 
     /** Spring 主工具箱：全部业务工具 */
@@ -85,7 +115,15 @@ public class AgentToolbox {
                         RetryPolicy retryPolicy,
                         AgentMetrics metrics,
                         @Value("${agent.tool.timeout-ms:15000}") long toolTimeoutMs,
-                        @Value("${agent.tool.max-attempts:2}") int toolMaxAttempts) {
+                        @Value("${agent.tool.max-attempts:2}") int toolMaxAttempts,
+                        @Value("${agent.tool.retry-on-timeout:false}") boolean retryOnTimeout,
+                        @Value("${agent.tool.orphan-watch-ms:60000}") long orphanWatchMs,
+                        @Value("${agent.tool.pool.core-size:4}") int poolCore,
+                        @Value("${agent.tool.pool.max-size:16}") int poolMax,
+                        @Value("${agent.tool.pool.queue-capacity:128}") int poolQueue,
+                        @Value("${agent.tool.pool.debug-core-size:1}") int debugCore,
+                        @Value("${agent.tool.pool.debug-max-size:2}") int debugMax,
+                        @Value("${agent.tool.pool.debug-queue-capacity:8}") int debugQueue) {
         List<Object> toolObjects = new ArrayList<>(List.of(scenicTools, knowledgeTools, memoryTools));
         // 故障注入工具仅在 agent.debug-tools.enabled=true 时存在
         DebugTools debugTools = debugToolsProvider.getIfAvailable();
@@ -98,23 +136,80 @@ public class AgentToolbox {
         this.ownerByTool = built.ownerByTool();
         this.toolNames = built.toolNames();
 
-        this.toolExecutor = createToolPool();
-        this.toolTimeoutMs = toolTimeoutMs;
-        this.toolMaxAttempts = Math.max(1, toolMaxAttempts);
-        this.retryPolicy = retryPolicy;
-        this.metrics = metrics;
+        // 主池：有界队列 + AbortPolicy（见 createPool 的注释，缺陷 9）
+        ExecutorService defaultPool = createPool("scenic-tool-", poolCore, poolMax, poolQueue);
+
+        // 池隔离（缺陷 13）：故障注入工具是唯一「故意慢/故意失败」的一类，
+        // 给它一个独立的小池。否则跑压测时它会把主池的槽位全占住，
+        // 让「慢工具」和「真故障」混在一起，分不清是谁的问题。
+        Map<String, ExecutorService> poolByTool = new HashMap<>();
+        if (debugTools != null) {
+            ExecutorService debugPool = createPool("scenic-tool-debug-", debugCore, debugMax, debugQueue);
+            for (Map.Entry<String, Object> entry : built.ownerByTool().entrySet()) {
+                if (entry.getValue() instanceof DebugTools) {
+                    poolByTool.put(entry.getKey(), debugPool);
+                }
+            }
+        }
+
+        this.res = new ExecResources(
+                defaultPool,
+                Map.copyOf(poolByTool),
+                createOrphanWatcher(),
+                Math.max(1, toolTimeoutMs),
+                Math.max(0, orphanWatchMs),
+                Math.max(1, toolMaxAttempts),
+                retryOnTimeout,
+                retryPolicy,
+                metrics);
 
         if (debugTools != null) {
-            log.warn("已启用故障注入工具（agent.debug-tools.enabled=true）");
+            log.warn("已启用故障注入工具（agent.debug-tools.enabled=true），使用隔离池 scenic-tool-debug-*");
         }
-        log.info("Agent 工具箱就绪，共 {} 个工具：{}；单工具超时 {}ms，最多 {} 次尝试",
-                specifications.size(), toolNames, toolTimeoutMs, this.toolMaxAttempts);
+        log.info("Agent 工具箱就绪，共 {} 个工具：{}", specifications.size(), toolNames);
+        log.info("工具超时策略：单次 {}ms（且不超过剩余 deadline）｜最多 {} 次尝试｜"
+                        + "超时重试={}｜孤儿观测 {}ms｜池 {}~{}/队列 {}｜拒绝策略 Abort",
+                res.toolTimeoutMs(), res.toolMaxAttempts(), res.retryOnTimeout(),
+                res.orphanWatchMs(), poolCore, poolMax, poolQueue);
     }
 
     /** 反射组装结果 */
     private record BuildResult(List<ToolSpecification> specifications,
                                Map<String, Object> ownerByTool,
                                List<String> toolNames) {}
+
+    /**
+     * 测试专用：绕过 Spring 依赖，直接用给定工具对象建箱。
+     *
+     * <p>生产实例请用 {@code @Autowired} 构造器。这里存在的理由很实际 ——
+     * 「超时后线程还在跑」「池满后快速拒绝」这类行为，只有把线程池压到 1 槽、
+     * 把超时压到 200ms 才能稳定复现，而生产构造器的三个工具类都带真实依赖。
+     *
+     * <p>{@code package-private}：只允许同包的测试使用，不对外暴露。
+     */
+    static AgentToolbox forTest(List<Object> toolObjects,
+                                long toolTimeoutMs,
+                                int toolMaxAttempts,
+                                boolean retryOnTimeout,
+                                long orphanWatchMs,
+                                int poolCore,
+                                int poolMax,
+                                int poolQueue,
+                                RetryPolicy retryPolicy,
+                                AgentMetrics metrics) {
+        BuildResult built = buildFrom(toolObjects);
+        return new AgentToolbox(built.specifications(), built.ownerByTool(), built.toolNames(),
+                new ExecResources(
+                        createPool("test-tool-", poolCore, poolMax, poolQueue),
+                        Map.of(),
+                        createOrphanWatcher(),
+                        Math.max(1, toolTimeoutMs),
+                        Math.max(0, orphanWatchMs),
+                        Math.max(1, toolMaxAttempts),
+                        retryOnTimeout,
+                        retryPolicy,
+                        metrics));
+    }
 
     private static BuildResult buildFrom(List<Object> toolObjects) {
         List<ToolSpecification> specs = new ArrayList<>();
@@ -149,9 +244,8 @@ public class AgentToolbox {
      */
     public AgentToolbox withTools(List<Object> toolObjects) {
         BuildResult built = buildFrom(toolObjects);
-        return new AgentToolbox(built.specifications(), built.ownerByTool(), built.toolNames(),
-                this.toolExecutor, this.toolTimeoutMs, this.toolMaxAttempts,
-                this.retryPolicy, this.metrics);
+        return new AgentToolbox(built.specifications(), built.ownerByTool(),
+                built.toolNames(), this.res);
     }
 
     /**
@@ -174,9 +268,7 @@ public class AgentToolbox {
             owners.put(name, owner);
             names.add(name);
         }
-        return new AgentToolbox(specs, owners, names,
-                this.toolExecutor, this.toolTimeoutMs, this.toolMaxAttempts,
-                this.retryPolicy, this.metrics);
+        return new AgentToolbox(specs, owners, names, this.res);
     }
 
     public List<ToolSpecification> specifications() {
@@ -191,15 +283,28 @@ public class AgentToolbox {
         return toolNames;
     }
 
+    /** 无常驻 deadline 的调用（兼容旧调用点）：只有单次工具超时这一道。 */
+    public String execute(ToolExecutionRequest request, String memoryId) {
+        return execute(request, memoryId, Long.MAX_VALUE);
+    }
+
     /**
      * 执行工具。
      *
-     * Wave 1 行为：
-     *   - 在独立线程池中执行并设**超时**（默认 15s），超时即中断并回灌超时说明；
-     *   - 对**可重试错误**（IO / 超时类）做有限次退避重试；
-     *   - 所有失败都转成以「工具「x」执行失败：」开头的文本回灌，模型可据此自纠或更换参数。
+     * @param deadlineMillis 整轮任务的绝对截止时刻（epoch ms），{@code Long.MAX_VALUE} 表示不限。
+     *                       2026-11-09（缺陷 10）：这个参数是新增的 ——
+     *                       原先 deadline 只在每步开头看一次，单步 4 个工具 × 15 秒 = 60 秒
+     *                       能整段越过它，总耗时实际是「120 秒 + 一个单步」。
+     *
+     * <p>行为：
+     *   <ul>
+     *     <li>每个工具执行前检查剩余预算，已用尽则**不执行**、直接回灌说明；</li>
+     *     <li>单次等待上限取 {@code min(单次配额, 剩余预算)} —— 不让最后一个工具拖过 deadline；</li>
+     *     <li>超时后 {@code cancel(true)} 只是「请求中断」，另有观察器记录线程实际又活了多久；</li>
+     *     <li>池满时**快速拒绝**（AbortPolicy），把「系统繁忙」回灌给模型，而不是让调用线程同步跑完。</li>
+     *   </ul>
      */
-    public String execute(ToolExecutionRequest request, String memoryId) {
+    public String execute(ToolExecutionRequest request, String memoryId, long deadlineMillis) {
         Object owner = ownerByTool.get(request.name());
         if (owner == null) {
             String msg = "错误：不存在名为「" + request.name() + "」的工具。当前可用工具：" + toolNames;
@@ -207,40 +312,97 @@ public class AgentToolbox {
             return msg;
         }
 
-        for (int attempt = 1; attempt <= toolMaxAttempts; attempt++) {
-            Future<String> future = toolExecutor.submit(
-                    () -> new DefaultToolExecutor(owner, request).execute(request, memoryId));
+        ExecutorService pool = res.poolByTool().getOrDefault(request.name(), res.defaultPool());
+
+        for (int attempt = 1; attempt <= res.toolMaxAttempts(); attempt++) {
+            // ── 缺陷 10：deadline 下移到每个工具执行前 ──────────────────────────
+            long budget = remainingBudget(deadlineMillis);
+            if (budget <= 0) {
+                res.metrics().degrade("tool_deadline");
+                log.warn("[TOOL] {} 未执行：本轮时间预算已用尽（deadline 已过）", request.name());
+                return "工具「" + request.name() + "」未执行：本轮回答的时间预算已经用尽。"
+                        + "请基于已有信息作答，并说明还有哪些细节需要游客再问一次。";
+            }
+            long timeoutMs = Math.min(res.toolTimeoutMs(), budget);
+
+            // ── 缺陷 8：用 latch 判「任务真的结束了」，不能用 future.get ──────
+            // future 被 cancel 之后 get() 会立刻抛 CancellationException，
+            // 它反映的是**调用方视角的状态**，不是线程是否还在跑。
+            CountDownLatch finished = new CountDownLatch(1);
+            long submitAt = System.currentTimeMillis();
+
+            Future<String> future;
             try {
-                return future.get(toolTimeoutMs, TimeUnit.MILLISECONDS);
+                future = pool.submit(() -> {
+                    try {
+                        return new DefaultToolExecutor(owner, request).execute(request, memoryId);
+                    } finally {
+                        finished.countDown();
+                    }
+                });
+            } catch (RejectedExecutionException e) {
+                // ── 缺陷 9：AbortPolicy 的快速拒绝路径 ────────────────────────
+                // 工具层不是「必须执行」的任务：拒绝一次，模型这一步失败，
+                // 它还能换个工具或直接作答。而 CallerRuns 会让 Tomcat 线程
+                // 同步跑完整个工具，15 秒超时形同虚设 —— 那才是真正的灾难。
+                res.metrics().toolRejected(request.name());
+                res.metrics().degrade("tool_rejected");
+                log.warn("[TOOL] {} 被快速拒绝：工具池已满（队列也满），不再排队。"
+                                + "这是背压信号 —— 拒绝一次模型还能自纠，同步阻塞会拖垮调用线程",
+                        request.name());
+                return "工具「" + request.name() + "」暂时不可用：系统当前工具调用繁忙，本次未执行。"
+                        + "请基于已有信息作答，或告知游客这个细节稍后再问。不要编造结果。";
+            }
+
+            try {
+                return future.get(timeoutMs, TimeUnit.MILLISECONDS);
 
             } catch (java.util.concurrent.TimeoutException e) {
                 future.cancel(true);
-                metrics.degrade("tool");
-                log.warn("工具 [{}] 执行超时（>{}ms），已中断", request.name(), toolTimeoutMs);
-                // 超时不重试：既无法确认下游是否已产生副作用，重试也会让延迟翻倍
-                return "工具「" + request.name() + "」执行失败：执行超时（超过 " + toolTimeoutMs
+                watchOrphan(request.name(), finished, submitAt);
+                res.metrics().degrade("tool");
+                log.warn("[TOOL] {} 执行超时（>{}ms，剩余预算 {}ms），已请求中断",
+                        request.name(), timeoutMs, budget);
+
+                // ── 缺陷 11：把「超时不重试」变成显式策略，而不是隐式 return ──
+                // 默认 false 的理由：超时意味着**无法确认下游是否已产生副作用**，
+                // 重试会让延迟翻倍且可能重复执行。要重试必须显式打开开关。
+                boolean canRetry = res.retryOnTimeout()
+                        && attempt < res.toolMaxAttempts()
+                        && remainingBudget(deadlineMillis) > 0;
+                if (canRetry && res.retryPolicy().backoff(attempt)) {
+                    log.warn("[TOOL] {} 第 {}/{} 次超时，agent.tool.retry-on-timeout=true，退避后重试",
+                            request.name(), attempt, res.toolMaxAttempts());
+                    continue;
+                }
+                if (!res.retryOnTimeout() && attempt < res.toolMaxAttempts()) {
+                    log.info("[TOOL] {} 超时不重试（agent.tool.retry-on-timeout=false）："
+                            + "无法确认下游是否已产生副作用，重试会翻倍延迟", request.name());
+                }
+                return "工具「" + request.name() + "」执行失败：执行超时（超过 " + timeoutMs
                         + " 毫秒未返回）。请换用其它工具，或如实告知游客该信息暂时查询不到。";
 
             } catch (InterruptedException e) {
+                future.cancel(true);
                 Thread.currentThread().interrupt();
                 return "工具「" + request.name() + "」执行失败：调用被中断。";
 
             } catch (ExecutionException e) {
                 Throwable cause = e.getCause() == null ? e : e.getCause();
                 String reason = rootMessage(cause);
-                boolean retriable = retryPolicy.isRetriable(cause);
-                boolean hasNextAttempt = attempt < toolMaxAttempts;
+                boolean retriable = res.retryPolicy().isRetriable(cause);
+                boolean hasNextAttempt = attempt < res.toolMaxAttempts();
 
-                if (retriable && hasNextAttempt) {
+                if (retriable && hasNextAttempt && remainingBudget(deadlineMillis) > 0) {
                     log.warn("工具 [{}] 第 {}/{} 次执行失败（可重试）：{}",
-                            request.name(), attempt, toolMaxAttempts, reason);
-                    if (!retryPolicy.backoff(attempt)) {
+                            request.name(), attempt, res.toolMaxAttempts(), reason);
+                    if (!res.retryPolicy().backoff(attempt)) {
                         break;
                     }
                     continue;
                 }
 
-                metrics.degrade("tool");
+                res.metrics().degrade("tool");
                 log.warn("工具 [{}] 执行失败（错误将回灌给模型自纠）: {}", request.name(), reason);
                 return "工具「" + request.name() + "」执行失败：" + reason
                         + "。请据此调整：可以换用其他工具、调整参数重试，或者直接如实告知游客"
@@ -248,22 +410,109 @@ public class AgentToolbox {
             }
         }
 
-        metrics.degrade("tool");
-        return "工具「" + request.name() + "」执行失败：重试 " + toolMaxAttempts + " 次仍未成功。"
+        res.metrics().degrade("tool");
+        return "工具「" + request.name() + "」执行失败：重试 " + res.toolMaxAttempts() + " 次仍未成功。"
                 + "请换用其它工具，或如实告知游客该信息暂时查询不到。";
     }
 
-    /** 工具执行线程池：有界队列 + CallerRuns 背压（满时由 Agent 线程自己执行，而不是丢任务） */
-    private ExecutorService createToolPool() {
+    /**
+     * 缺陷 8 / 缺陷 13：观测「超时之后，那个线程还活了多久」。
+     *
+     * <p>没有这个数，线程泄漏完全是静默的：模型看到的是「执行超时」，
+     * 监控看到的是「超时次数 +1」，而池子里少了一个槽位这件事**没有任何信号**。
+     * 等 16 个槽位被占满，所有工具都开始报超时，排查的人会以为是下游集体故障。
+     *
+     * <p>观察器跑在**独立的单线程池**上（不能复用工具池 —— 它正是被占满的那个）。
+     * 队列有界 + DiscardPolicy：观测丢了不影响主流程，比阻塞好。
+     */
+    private void watchOrphan(String toolName, CountDownLatch finished, long submitAt) {
+        long watchMs = res.orphanWatchMs();
+        if (watchMs <= 0) {
+            return;
+        }
+        try {
+            res.orphanWatcher().execute(() -> {
+                boolean ended;
+                try {
+                    ended = finished.await(watchMs, TimeUnit.MILLISECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+                long lived = System.currentTimeMillis() - submitAt;
+                res.metrics().toolOrphaned(toolName, lived);
+                if (ended) {
+                    log.warn("[TOOL] {} 超时后线程又运行了 {}ms 才结束（这段时间池内槽位仍被占用）",
+                            toolName, lived);
+                } else {
+                    log.error("[TOOL] {} 超时后 {}ms 仍未结束 —— 工具不响应中断，线程疑似永久泄漏，"
+                                    + "工具池容量正在被侵蚀。请给该工具补 IO 层超时（HTTP/JDBC）。",
+                            toolName, watchMs);
+                }
+            });
+        } catch (RejectedExecutionException ignored) {
+            // DiscardPolicy 本不会抛，这里只是防御
+        }
+    }
+
+    /** 剩余时间预算；{@code Long.MAX_VALUE} 表示不设总 deadline（不做减法，避免溢出） */
+    private static long remainingBudget(long deadlineMillis) {
+        if (deadlineMillis == Long.MAX_VALUE) {
+            return Long.MAX_VALUE;
+        }
+        return deadlineMillis - System.currentTimeMillis();
+    }
+
+    /**
+     * 创建工具执行池。
+     *
+     * <p><b>拒绝策略必须是 AbortPolicy</b>（2026-11-09 · 缺陷 9 / R17）：
+     * 原先用 {@code CallerRunsPolicy}，它的语义是「池满时由提交任务的线程自己执行」。
+     * 而 {@code AbstractExecutorService.submit} 是：
+     * <pre>
+     *   FutureTask ftask = newTaskFor(task);
+     *   execute(ftask);     // ← CallerRuns 在这里就把 ftask 同步跑完了
+     *   return ftask;
+     * </pre>
+     * 于是 {@code future.get(15_000, MILLISECONDS)} 面对的是一个**已经完成**的 Future，
+     * 立即返回 —— 超时一次都不会触发。池越满（越需要超时保护），超时越失效。
+     *
+     * <p>工具层不是「必须执行」的任务：快速拒绝 + 把「系统繁忙」回灌给模型，
+     * 模型可以换工具或直接作答，整轮对话仍然收敛。
+     */
+    private static ExecutorService createPool(String prefix, int coreSize, int maxSize, int queueCapacity) {
         ThreadPoolExecutor pool = new ThreadPoolExecutor(
-                4, 16, 60L, TimeUnit.SECONDS, new LinkedBlockingQueue<>(128));
+                Math.max(1, coreSize), Math.max(Math.max(1, coreSize), maxSize),
+                60L, TimeUnit.SECONDS, new LinkedBlockingQueue<>(Math.max(1, queueCapacity)));
         pool.setThreadFactory(runnable -> {
-            Thread thread = new Thread(runnable, "scenic-tool-" + THREAD_SEQ.incrementAndGet());
+            Thread thread = new Thread(runnable, prefix + THREAD_SEQ.incrementAndGet());
             thread.setDaemon(true);
             return thread;
         });
-        pool.setRejectedExecutionHandler(new ThreadPoolExecutor.CallerRunsPolicy());
+        pool.setRejectedExecutionHandler(new ThreadPoolExecutor.AbortPolicy());
         return pool;
+    }
+
+    /** 孤儿观察器：单线程、有界队列、满则丢弃（只影响观测，不影响主流程） */
+    private static ExecutorService createOrphanWatcher() {
+        ThreadPoolExecutor watcher = new ThreadPoolExecutor(
+                1, 1, 0L, TimeUnit.MILLISECONDS, new LinkedBlockingQueue<>(256));
+        watcher.setThreadFactory(runnable -> {
+            Thread thread = new Thread(runnable, "scenic-tool-orphan-" + WATCHER_SEQ.incrementAndGet());
+            thread.setDaemon(true);
+            return thread;
+        });
+        watcher.setRejectedExecutionHandler(new ThreadPoolExecutor.DiscardPolicy());
+        return watcher;
+    }
+
+    @PreDestroy
+    public void shutdown() {
+        // 派生工具箱共享同一个 res，会被重复调用 —— shutdown 是幂等的
+        res.orphanWatcher().shutdownNow();
+        res.poolByTool().values().forEach(ExecutorService::shutdownNow);
+        res.defaultPool().shutdownNow();
+        log.info("[TOOL] 工具线程池已关闭");
     }
 
     private String rootMessage(Throwable t) {

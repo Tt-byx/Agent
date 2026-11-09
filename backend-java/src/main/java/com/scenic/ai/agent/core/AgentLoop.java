@@ -313,7 +313,10 @@ public class AgentLoop {
                 // Wave 3：工具指标带工具名，并记录单步耗时（phase=tool）
                 metrics.toolCalled(request.name());
                 long toolStart = System.currentTimeMillis();
-                String observation = agentToolbox.execute(request, memoryKey);
+                // 2026-11-09（缺陷 10）：把 deadline 传下去 —— 原先只在每步开头检查一次，
+                // 单步 4 个工具 × 15 秒 = 60 秒能整段越过它（总耗时实际 180 秒）。
+                // 现在每个工具执行前都会看剩余预算，单次等待也不会超过它。
+                String observation = agentToolbox.execute(request, memoryKey, deadline);
                 metrics.agentStep(step, "tool", System.currentTimeMillis() - toolStart);
                 boolean failed = observation.contains("执行失败：");
                 if (failed) {
@@ -567,7 +570,9 @@ public class AgentLoop {
 
                 metrics.toolCalled(request.name());
                 long toolStart = System.currentTimeMillis();
-                String observation = toolbox.execute(request, memoryKey);
+                // 2026-11-09（缺陷 10）：与同步路径同一套 —— 每个工具执行前检查剩余预算。
+                // 流式路径更脆弱：sseExecutor 只有 8 条线程，一条被卡 60 秒就少 1/8 并发。
+                String observation = toolbox.execute(request, memoryKey, deadline);
                 metrics.agentStep(step, "tool", System.currentTimeMillis() - toolStart);
                 boolean failed = observation.contains("执行失败：");
                 if (failed) {
