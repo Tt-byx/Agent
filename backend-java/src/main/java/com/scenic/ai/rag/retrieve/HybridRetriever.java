@@ -61,6 +61,24 @@ public class HybridRetriever {
         log.info("混合检索默认模式: {}", defaultMode);
     }
 
+    /**
+     * 当前配置的默认模式对应的指标 key。
+     *
+     * <p>为什么需要：评测要按分类统计，但「三种模式 × 八个分类 = 24 组」
+     * 数据太碎、读不出结论。分类维度只对**线上实际使用的模式**有意义 ——
+     * 你关心的是「生产环境里价格类问题是不是特别差」，不是「纯向量模式下价格类多差」。
+     *
+     * <p>用配置驱动而不是硬编码 HYBRID_RERANK：如果哪天把 rag.mode 改回 vector，
+     * 分类统计应该跟着变，否则统计的是没在跑的策略。
+     */
+    public String defaultModeKey() {
+        return switch (defaultMode) {
+            case VECTOR -> VECTOR_KEY;
+            case HYBRID -> HYBRID_KEY;
+            case HYBRID_RERANK -> HYBRID_RERANK_KEY;
+        };
+    }
+
     /** 对话链路入口：按 `rag.mode` 配置的模式检索并拼装上下文 */
     public String retrieveContext(String query) {
         return toContext(retrieve(query, defaultMode), maxContextChars);

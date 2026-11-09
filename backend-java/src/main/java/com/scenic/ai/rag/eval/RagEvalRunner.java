@@ -60,16 +60,36 @@ public class RagEvalRunner {
         this.embeddingModel = embeddingModel;
     }
 
-    public record Item(int no, String question, String expectedFact) {}
+    public record Item(int no, String question, String expectedFact, String category) {}
 
     /** 单条问题的评测结果：三种模式各自的首命中位次（-1 表示 top-K 内未命中） */
-    public record Detail(int no, String question, String expectedFact, Map<String, Integer> firstHitRank) {}
+    public record Detail(int no, String question, String expectedFact, String category,
+                         Map<String, Integer> firstHitRank) {}
 
+    /**
+     * 单个分类的指标。
+     *
+     * <p>{@code count} 是该分类的题数 —— 必须一起返回：
+     * route 只有 3 题，它的 0.667 和 fact 的 0.667（48 题）可信度完全不同。
+     * 不给题数，看的人会拿小样本的数字当结论。
+     */
+    public record CategoryStat(String category,
+                               int count,
+                               double recallAtK,
+                               double hitAt1,
+                               double mrr) {}
+
+    /**
+     * @param byCategory 按分类统计的指标（**只对线上实际使用的模式计算**，见 modeKey）
+     * @param modeKey    分类统计所依据的模式，避免「不知道这个分类表是哪个策略的」
+     */
     public record Report(int total,
                          int k,
                          Map<String, Double> recallAtK,
                          Map<String, Double> hitAt1,
                          Map<String, Double> mrr,
+                         List<CategoryStat> byCategory,
+                         String modeKey,
                          List<Detail> details) {}
 
     public List<Item> loadDataset() {
@@ -89,7 +109,13 @@ public class RagEvalRunner {
                 if (parts.length < 2) {
                     continue;
                 }
-                items.add(new Item(++no, parts[0].strip(), parts[1].strip()));
+                // 2026-11-08：第三列（分类）此前被丢弃，导致「哪类问题检索弱」看不出来。
+                // 缺列时归入「未分类」，不因为缺一个可选字段就把整道题丢掉。
+                String category = parts.length >= 3 ? parts[2].strip() : "";
+                if (category.isEmpty()) {
+                    category = "未分类";
+                }
+                items.add(new Item(++no, parts[0].strip(), parts[1].strip(), category));
             }
         } catch (Exception e) {
             RedisShortCircuitException.rethrowIf(e);   // 短路必须冒泡，不能被降级逻辑吞掉
@@ -131,7 +157,8 @@ public class RagEvalRunner {
                 firstHitRank.put(entry.getKey(), rank);
                 ranksByMode.get(entry.getKey()).add(Math.max(rank, 0));
             }
-            details.add(new Detail(item.no(), item.question(), item.expectedFact(), firstHitRank));
+            details.add(new Detail(item.no(), item.question(), item.expectedFact(),
+                    item.category(), firstHitRank));
             log.info("评测 [{}/{}] {} -> {}", item.no(), items.size(), item.question(), firstHitRank);
         }
 
@@ -146,9 +173,42 @@ public class RagEvalRunner {
                     .mapToDouble(r -> r > 0 ? 1.0 / r : 0.0).average().orElse(0)));
         }
 
+        // ── 分类统计 ──────────────────────────────────────────────
+        // 只对线上实际使用的模式计算：三个模式 × 八个分类 = 24 组，读不出结论。
+        // 真正有用的问题是「生产里哪类问题检索弱」，那只跟当前策略有关。
+        String primaryKey = hybridRetriever.defaultModeKey();
+        Map<String, List<Integer>> ranksByCategory = new LinkedHashMap<>();
+        for (Detail d : details) {
+            Integer r = d.firstHitRank().get(primaryKey);
+            ranksByCategory
+                    .computeIfAbsent(d.category(), c -> new ArrayList<>())
+                    .add(Math.max(r == null ? -1 : r, 0));
+        }
+
+        List<CategoryStat> byCategory = ranksByCategory.entrySet().stream()
+                .map(e -> {
+                    List<Integer> ranks = e.getValue();
+                    return new CategoryStat(
+                            e.getKey(),
+                            ranks.size(),
+                            round(ratio(ranks, r -> r > 0)),
+                            round(ratio(ranks, r -> r == 1)),
+                            round(ranks.stream()
+                                    .mapToDouble(r -> r > 0 ? 1.0 / r : 0.0)
+                                    .average().orElse(0)));
+                })
+                // 题多的分类排前面：48 题的 fact 比 3 题的 route 更值得先看
+                .sorted((a, b) -> Integer.compare(b.count(), a.count()))
+                .toList();
+
         log.info("评测完成：{} 条问题 | Recall@{}={} | Hit@1={} | MRR={}",
                 items.size(), K, recallAtK, hitAt1, mrr);
-        return new Report(items.size(), K, recallAtK, hitAt1, mrr, details);
+        for (CategoryStat c : byCategory) {
+            log.info("  分类 {}（{}题）: Recall={} Hit@1={} MRR={}",
+                    c.category(), c.count(), c.recallAtK(), c.hitAt1(), c.mrr());
+        }
+        return new Report(items.size(), K, recallAtK, hitAt1, mrr,
+                byCategory, primaryKey, details);
     }
 
     /**

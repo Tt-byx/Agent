@@ -105,6 +105,81 @@ public class SemanticCache {
     /** 向量缓存上限。约 8MB，够覆盖日常问题的多样性。 */
     private static final int MAX_EMBEDDING_CACHE = 2000;
 
+    /**
+     * 指代词表 —— 出现即判定「这条 query 依赖上下文，不能跨会话复用」。
+     *
+     * <p><b>要解决的问题（2026-11-08 发现）</b>：缓存键是「query 文本的向量」，
+     * 而指代词的语义**由上下文决定**。同一个字符串在不同会话里指向不同实体：
+     *
+     * <pre>
+     * 会话1  灵山大佛有多高 → 它用了多少铜 → 缓存「它用了多少铜」= 725 吨（大佛）
+     * 会话2  灵山梵宫有多高 → 它用了多少铜 → 命中！返回 725 吨（其实问的是梵宫）
+     * </pre>
+     *
+     * <p>向量相似度会是 1.000（字面完全相同），必然命中，而答案对象错了 ——
+     * 这类错误最危险的地方在于「看起来合理」，用户无法察觉。
+     *
+     * <p><b>为什么不做统计</b>：这里只在入口判一次，代价是几次字符串查找。
+     * 真正的成本在「误判」——误判只会少一次缓存命中，不会给出错误答案，方向是安全的。
+     *
+     * <p><b>为什么不收「其」「该」「此」</b>：「其实」「尤其」「大概」「因此」「其他」
+     * 这些常见词会带来大量误判。宁可漏判（少跳过几条），也不要错判（把正常首轮问题也跳过）。
+     * 「他」保留：「其他景点」虽然误判，但它确实依赖上下文（其他 = 除了刚才说的），
+     * 误判方向正好是对的。
+     */
+    private static final java.util.List<String> ANAPHORS = java.util.List.of(
+            "它", "他", "她",
+            "这个", "那个", "这些", "那些",
+            "这里", "那里", "这儿", "那儿",
+            "上述", "刚才", "前面说", "刚说"
+    );
+
+    /**
+     * 实体 / 主题提示词 —— 用于判断「过短的 query 是不是省略式追问」。
+     *
+     * <p>「多少钱」（3 字）不含任何提示词 → 视为省略式追问，跳过缓存；
+     * 「开放时间」（4 字）含「开放」 → 自包含，正常缓存。
+     */
+    private static final java.util.List<String> TOPIC_HINTS = java.util.List.of(
+            "灵山", "大佛", "梵宫", "九龙", "祥符", "五智", "阿育", "菩提", "胜境",
+            "门票", "票价", "价格", "路线", "开放", "时间", "天气", "演出", "表演",
+            "停车", "交通", "斋饭", "住宿", "洗手间", "导览", "年卡", "优惠"
+    );
+
+    /** 过短阈值：中文按字符数，6 字以下且无主题词，大概率是「那门票呢」这类省略 */
+    private static final int SHORT_QUERY_CHARS = 6;
+
+    /**
+     * 判断 query 是否「依赖上下文」——含指代词，或是过短的省略式追问。
+     *
+     * <p>这类 query 的答案绑定当前会话的上下文，**不能作为跨会话共享的缓存键**。
+     * 命中判定和写入判定都用它：查的时候跳过 = 穿透到真实链路（拿正确答案），
+     * 写的时候跳过 = 不污染共享缓存。
+     */
+    static boolean looksContextDependent(String query) {
+        if (query == null) {
+            return false;
+        }
+        String q = query.strip();
+        if (q.isEmpty()) {
+            return false;
+        }
+        for (String a : ANAPHORS) {
+            if (q.contains(a)) {
+                return true;
+            }
+        }
+        if (q.length() < SHORT_QUERY_CHARS) {
+            for (String t : TOPIC_HINTS) {
+                if (q.contains(t)) {
+                    return false;   // 短但自包含，例如「门票多少」
+                }
+            }
+            return true;            // 短且无主题词，例如「多少钱」
+        }
+        return false;
+    }
+
     public SemanticCache(@Lazy @Qualifier("semanticCacheStore") EmbeddingStore<TextSegment> store,
                          EmbeddingModel embeddingModel,
                          VectorStoreAdmin vectorStoreAdmin,
@@ -139,6 +214,13 @@ public class SemanticCache {
     /** 命中则返回缓存的答案（已校验 TTL 与阈值） */
     public Optional<String> lookup(String query) {
         if (!enabled || query == null || query.isBlank()) {
+            return Optional.empty();
+        }
+        // 2026-11-08：指代型追问不做缓存查询。
+        // 「它用了多少铜」在不同会话指向不同实体，命中别人写的答案 = 静默的错误答案。
+        // 跳过 = 穿透到真实链路，拿的是正确答案，代价只是这一轮不省时间。
+        if (looksContextDependent(query)) {
+            log.debug("[CACHE] query 依赖上下文，跳过缓存查询：{}", abbreviate(query));
             return Optional.empty();
         }
         try {
@@ -176,6 +258,12 @@ public class SemanticCache {
     public void store(String query, String answer) {
         if (!enabled || query == null || query.isBlank()
                 || answer == null || answer.isBlank()) {
+            return;
+        }
+        // 2026-11-08：指代型追问不写缓存。
+        // 写进去就是给下一个问「它用了多少铜」的人埋雷 —— 他会拿到本轮对象的答案。
+        if (looksContextDependent(query)) {
+            log.info("[CACHE] query 依赖上下文（含指代/过短），跳过缓存写入：{}", abbreviate(query));
             return;
         }
         if (looksPersonalized(answer)) {
