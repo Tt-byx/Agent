@@ -49,9 +49,12 @@ agent:
   debug-tools:
     enabled: false
   max-steps: 6
-  # 生产上下文预算收紧（省 token 成本）：3500 token ≈ 原来的 5000 字符
+  # 2026-11-09：与开发环境统一为 10000 token。
+  # 原来这里是 max-chars: 5000（比开发更紧，为了省 token 成本），
+  # 但端到端验证时 prod profile 生效，收紧后看不真实的历史轮次。
+  # 若上线后要压成本，再单独下调这里（比如 6000）。
   context:
-    max-tokens: 3500
+    max-tokens: 10000
 
 mcp:
   # MCP 端点的配额对客户端更宽松（一次会话会连续调多个工具），

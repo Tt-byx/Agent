@@ -192,8 +192,11 @@ public class AgentLoop {
         String systemText = buildSystemMessage(systemPrompt, sessionId, memoryKey, userMessage);
         List<ChatMessage> messages = new ArrayList<>();
         messages.add(SystemMessage.from(systemText));
-        messages.addAll(loadRecentMessages(sessionId,
-                maxContextTokens - tokenCounter.count(systemText)));
+        // 剩余预算归零而不是留负数：system 本身超预算时（配置填得很小），
+        // 负数进 selectWindow 虽然也能靠「至少保留最近 1 轮」兜住，
+        // 但日志打出「上下文预算 -300 token」会让人以为哪里算错了。
+        int historyBudget = Math.max(0, maxContextTokens - tokenCounter.count(systemText));
+        messages.addAll(loadRecentMessages(sessionId, historyBudget));
         messages.add(UserMessage.from(userMessage));
 
         List<Step> trace = new ArrayList<>();
@@ -385,8 +388,9 @@ public class AgentLoop {
         String systemText = buildSystemMessage(baseSystemPrompt, sessionId, memoryKey, question);
         List<ChatMessage> messages = new ArrayList<>();
         messages.add(SystemMessage.from(systemText));
-        messages.addAll(loadRecentMessages(sessionId,
-                maxContextTokens - tokenCounter.count(systemText)));
+        // 与 runWith 同样的归零处理（剩余预算可能为负）
+        int historyBudget = Math.max(0, maxContextTokens - tokenCounter.count(systemText));
+        messages.addAll(loadRecentMessages(sessionId, historyBudget));
         messages.add(UserMessage.from(question));
 
         List<Step> trace = new ArrayList<>();

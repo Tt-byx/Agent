@@ -1,0 +1,79 @@
+# 上下文改造的端到端验证
+
+验证「近期对话从 system 文本搬回消息数组」+「token 预算」这套改动。
+
+## 为什么要单独一组脚本
+
+单测（`AgentContextWindowTest`）只能证明裁剪逻辑正确，证明不了
+**历史真的作为消息发出去了**。而且这类改动最容易出现「看起来在工作、
+实际模型没看见」的假绿 —— 必须让真实模型答出「只有上下文才知道」的信息。
+
+## 前置：起一个关掉限流的探针
+
+主服务（10086）是 prod，限流 10 次/分钟，跑不完这些用例。
+
+```bash
+cd <项目根>
+docker compose up -d --build app                       # 先部署最新代码
+docker rm -f verify-probe 2>/dev/null
+docker run -d --name verify-probe --network agent_default -p 10088:10088 \
+  --env-file .env -e SPRING_PROFILES_ACTIVE=prod \
+  -e SCENIC_MYSQL_HOST=mysql -e SCENIC_PG_HOST=pgvector -e SPRING_DATA_REDIS_HOST=redis \
+  --entrypoint sh agent-app:latest -c \
+  "java -jar app.jar --server.port=10088 --gateway.rate-limit.enabled=false"
+sleep 28 && curl -s http://localhost:10088/api/system/health
+```
+
+跑完清理：`docker rm -f verify-probe`
+
+## 三个脚本
+
+| 脚本 | 验证什么 | 耗时 |
+|---|---|---|
+| `verify_e2e.py core` | 上下文记忆、指代消解（同步+流式）、实体切换、匿名、异常输入 | ~60s |
+| `verify_long.py` | 20 轮对话：token 是否线性累积、第 20 轮能否回溯第 1 轮 | ~120s |
+| `verify_trim.py` | 预算不够时裁剪是否生效（需要压低预算，见下） | ~40s |
+
+## 裁剪测试要压低预算
+
+10000 token 能装 50 轮左右，正常跑十几轮触发不了。启动探针时加：
+
+```
+--agent.context.max-tokens=1500
+```
+
+1500 低于 system 本身（约 1340 token），剩余预算只剩一百多，
+第二轮开始就会裁剪。日志里应当出现：
+
+```
+上下文预算 161 token：短期滑窗由 12 条收敛为最近 2 条
+```
+
+## 两个容易误判的点
+
+**1. 「取货码」这类用例答对了，不代表裁剪没生效**
+
+第 1 轮说「记一下，我的取货码是 A7391」会触发 `rememberVisitorPreference`，
+写进 pgvector 长期记忆。之后每轮都从 system 的「长期偏好」段落召回 ——
+**裁剪只作用于短期对话历史（messages 数组），不影响长期偏好**。
+
+裁剪是否生效以日志为准，不以模型答对为准。
+
+**2. 问景点属性证明不了历史在生效**
+
+「大佛有多高」即使没有历史，模型靠知识库也能答对。
+所以核心用例用的是「我最喜欢的颜色」「取货码」这类**知识库里不存在**的信息。
+
+## 实测结论（2026-11-09）
+
+- 核心用例 9/9 通过
+- 20 轮后单轮 prompt token 从 3795 涨到 7965，回溯源问题准确
+- 裁剪日志确认：12 条 → 2 条
+- 全程 0 异常
+
+## 顺带发现并修复的缺陷
+
+`SemanticCache` 的 `PERSONAL_MARKERS` 只认「你的偏好」这类固定说法，
+「您最喜欢的颜色是蓝色」穿过了检查，被写进全局缓存并返回给了另一个身份的游客
+（隐私泄漏）。修复方式：在 **query 侧**判断第一人称，见
+`SemanticCache#looksIdentityDependent`。

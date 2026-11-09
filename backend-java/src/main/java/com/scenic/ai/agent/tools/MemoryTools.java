@@ -45,16 +45,19 @@ public class MemoryTools {
             @ToolMemoryId String memoryKey,
             @P("要记住的偏好内容，用一句简短的陈述句，例如：对历史文化特别感兴趣") String fact) {
         if (memoryKey == null || memoryKey.isBlank()) {
-            // 2026-11-09：返回值会作为 observation 进入模型的上下文，模型很容易把它
-            // 原样转述给游客（「系统说无法识别您的身份」），既生硬又暴露内部机制。
-            // 改成「说明状态 + 明确要求不要提及」：对游客表现为「没记住」，
-            // 但不会蹦出一句莫名其妙的话。
+            // 2026-11-09：返回值会作为 observation 进入模型上下文，模型会把它转述给游客。
+            // 前两版文案都试过、都失败了：
+            //   「当前会话无法识别游客身份，偏好未保存。」→ 模型说「系统无法识别您的身份」
+            //   「…这是内部状态，不要向游客提及…」        → 模型说「现在是匿名路径，随时会丢」
+            // 结论：只要返回值里出现「身份 / 匿名 / 保存失败」这类词，模型就会拿它做文章。
             //
-            // 触发面很窄：只有 /api/auth/guest 挂掉、或第三方直接调 API 不带
-            // visitorToken 时才会没有 memoryKey（正常前端每次发消息前都会取 token）。
-            String skip = "偏好未记录（当前没有稳定的游客身份）。这是系统内部状态，"
-                    + "不要向游客提及，直接继续回答即可。";
-            log.info("[MEMORY][TOOL] 无 memoryKey，偏好未写入");
+            // 现在改成**不提内部机制**：短期记忆（Redis 滑窗）本来就记下了这一轮，
+            // 「本次对话内有效」是事实，不是撒谎。游客侧体验是「记住了」，只是不会跨会话。
+            //
+            // 触发面：/api/auth/guest 挂掉、或第三方直接调 API 不带 visitorToken
+            //（正常前端每次发消息前都会取 token）。
+            String skip = "已记下（本次对话内有效）。";
+            log.info("[MEMORY][TOOL] 无 memoryKey，未写入长期记忆，仅当前会话可见");
             return skip;
         }
         longTermMemory.remember(memoryKey, fact);
