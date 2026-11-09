@@ -45,8 +45,16 @@ public class MemoryTools {
             @ToolMemoryId String memoryKey,
             @P("要记住的偏好内容，用一句简短的陈述句，例如：对历史文化特别感兴趣") String fact) {
         if (memoryKey == null || memoryKey.isBlank()) {
-            String skip = "当前会话无法识别游客身份，偏好未保存。";
-            log.info("[MEMORY][TOOL] {}", skip);
+            // 2026-11-09：返回值会作为 observation 进入模型的上下文，模型很容易把它
+            // 原样转述给游客（「系统说无法识别您的身份」），既生硬又暴露内部机制。
+            // 改成「说明状态 + 明确要求不要提及」：对游客表现为「没记住」，
+            // 但不会蹦出一句莫名其妙的话。
+            //
+            // 触发面很窄：只有 /api/auth/guest 挂掉、或第三方直接调 API 不带
+            // visitorToken 时才会没有 memoryKey（正常前端每次发消息前都会取 token）。
+            String skip = "偏好未记录（当前没有稳定的游客身份）。这是系统内部状态，"
+                    + "不要向游客提及，直接继续回答即可。";
+            log.info("[MEMORY][TOOL] 无 memoryKey，偏好未写入");
             return skip;
         }
         longTermMemory.remember(memoryKey, fact);
