@@ -144,8 +144,8 @@ public class AgentLoop {
                      @Value("${agent.timeout-seconds:120}") long timeoutSeconds,
                      @Value("${agent.max-tools-per-step:4}") int maxToolsPerStep,
                      @Value("${agent.context.max-tokens:10000}") int maxContextTokens,
-                     @Value("${agent.context.max-tool-tokens:6000}") int maxToolTokens,
-                     @Value("${agent.context.max-tool-result-tokens:3000}") int maxToolResultTokens,
+                     @Value("${agent.context.max-tool-tokens:10000}") int maxToolTokens,
+                     @Value("${agent.context.max-tool-result-tokens:3400}") int maxToolResultTokens,
                      TokenCounter tokenCounter,
                      @Value("${agent.system-prompt:prompts/scenic-agent-system.txt}") String systemPromptPath)
             throws IOException {
@@ -719,7 +719,10 @@ public class AgentLoop {
     }
 
     /** 工具结果被截断时追加的说明，让模型知道内容不完整，而不是当成全文。 */
-    private static final String TRUNCATED_MARK = "\n（工具输出过长，已截断）";
+    private static final String TRUNCATED_MARK = "\n（工具输出超出预算，后续内容已省略）";
+
+    /** 知识库上下文的分块标记。截断时以它为边界，保证不切碎单条参考资料。 */
+    private static final String CHUNK_MARKER = "【参考资料";
 
     /** 工具结果预算守卫的返回：最终进消息的文本 + 它实际占的 token。 */
     private record CappedToolResult(String text, int tokens) {}
@@ -756,7 +759,7 @@ public class AgentLoop {
 
         // 闸门 1：单次上限
         if (cost > maxToolResultTokens) {
-            text = tokenCounter.truncate(observation, maxToolResultTokens) + TRUNCATED_MARK;
+            text = cutWithMark(observation, maxToolResultTokens);
             cost = tokenCounter.count(text);
             metrics.degrade("tool_output_trim");
             log.warn("[TOOL] {} 输出 {} token 超过单次上限 {}，已截断到 {}",
@@ -772,13 +775,38 @@ public class AgentLoop {
             return new CappedToolResult(omitted, tokenCounter.count(omitted));
         }
         if (cost > remaining) {
-            text = tokenCounter.truncate(text, remaining) + TRUNCATED_MARK;
+            text = cutWithMark(text, remaining);
             cost = tokenCounter.count(text);
             metrics.degrade("tool_output_trim");
             log.warn("[TOOL] {} 结果触发累计预算，截断到 {} token（剩余 {}）",
                     toolName, cost, remaining);
         }
         return new CappedToolResult(text, cost);
+    }
+
+    /**
+     * 按**语义块边界**截断工具输出（2026-11-09，缺陷 6）。
+     *
+     * <p>为什么不能直接 {@code tokenCounter.truncate}：
+     * {@code HybridRetriever.toContext} 花了大段注释论证「半句话比没有更糟」，
+     * 为此专门选了「整块丢弃」；但上层这里按 token 硬切一刀，把最后一条
+     * 参考资料切成半句 —— 两层都截断、粒度不同，上层是最后一道，一定赢，
+     * 于是「每条资料都完整」的承诺在最外层被破掉。
+     *
+     * <p>典型断头：
+     * <pre>
+     * 【参考资料5】(来源: 灵山胜境介绍)
+     * 灵山大佛通高 88 米，其中佛体 79 米、莲花瓣 9 米，加上台基
+     * </pre>
+     * 模型不会意识到这条资料不完整。
+     *
+     * <p>知识库结果（含「【参考资料」标记）按块边界切；天气/票价这类
+     * 非结构化短文本本来就不会超，退化为普通 token 截断即可。
+     */
+    private String cutWithMark(String text, int maxTokens) {
+        String cut = tokenCounter.truncateAtBlockBoundary(text, maxTokens, CHUNK_MARKER);
+        // 真的截短了才加说明；否则「原文本来就不长」会平白多一行提示
+        return cut.length() < text.length() ? cut + TRUNCATED_MARK : cut;
     }
 
     /**

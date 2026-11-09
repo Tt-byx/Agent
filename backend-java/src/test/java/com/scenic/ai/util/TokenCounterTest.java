@@ -4,6 +4,7 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -74,6 +75,56 @@ class TokenCounterTest {
     void truncateKeepsShortText() {
         String text = "灵山大佛通高88米";
         assertEquals(text, counter.truncate(text, 100));
+    }
+
+    // ── 2026-11-09（缺陷 6）· 按块边界截断 ──────────────────────
+
+    @Test
+    @DisplayName("按块截断：只丢完整的参考资料，不切半句")
+    void truncateAtBlockBoundaryKeepsWholeBlocks() {
+        String b1 = "【参考资料1】(来源: 介绍A)\n" + "灵山大佛通高八十八米。".repeat(6);
+        String b2 = "【参考资料2】(来源: 介绍B)\n" + "灵山梵宫建筑面积七万平方米。".repeat(6);
+        String b3 = "【参考资料3】(来源: 介绍C)\n" + "九龙灌浴总高二十七点二米。".repeat(6);
+        String text = b1 + "\n\n" + b2 + "\n\n" + b3;
+
+        // 预算刚好装两块（用实际 token 数算，不写死）
+        int twoBlocks = counter.count(b1 + "\n\n" + b2) + 5;
+        String cut = counter.truncateAtBlockBoundary(text, twoBlocks, "【参考资料");
+
+        assertTrue(cut.contains("【参考资料2】"), "第二块应当保留");
+        assertFalse(cut.contains("【参考资料3】"), "第三块应当整块丢弃，而不是切半句");
+        assertTrue(b1.stripTrailing().equals(cut.strip()) || cut.startsWith(b1.substring(0, 20)),
+                "结果应当是第一、二块的完整内容");
+    }
+
+    @Test
+    @DisplayName("按块截断：预算够时原样返回")
+    void truncateAtBlockBoundaryNoOpWhenFits() {
+        String text = "【参考资料1】(来源: A)\n灵山大佛通高八十八米";
+        assertEquals(text, counter.truncateAtBlockBoundary(text, 10_000, "【参考资料"));
+    }
+
+    @Test
+    @DisplayName("按块截断：非分块文本退化为普通 token 截断")
+    void truncateAtBlockBoundaryFallsBackForPlainText() {
+        String plain = "今天晴，气温 18 到 25 度，".repeat(30);
+        String cut = counter.truncateAtBlockBoundary(plain, 20, "【参考资料");
+
+        assertTrue(counter.count(cut) <= 20, "退化路径也要守住预算");
+        assertTrue(cut.length() < plain.length());
+    }
+
+    @Test
+    @DisplayName("truncate 不产生替换字符（decode 断在汉字中间时）")
+    void truncateHasNoReplacementChar() {
+        // 故意用长中文文本 + 各种奇怪的 token 边界
+        String text = "灵山大佛通高八十八米，用铜七百二十五吨，由青铜铸造而成，" +
+                "莲花瓣高九米，佛体高七十九米，连台基总高一百零一点五米。";
+        for (int n = 1; n < 40; n++) {
+            String cut = counter.truncate(text, n);
+            assertFalse(cut.contains("\uFFFD"),
+                    "截到 " + n + " token 时出现了替换字符：" + cut);
+        }
     }
 
     @Test

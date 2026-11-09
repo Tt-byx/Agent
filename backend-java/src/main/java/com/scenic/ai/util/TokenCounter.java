@@ -91,6 +91,86 @@ public class TokenCounter {
         for (int i = 0; i < maxTokens; i++) {
             head.add(tokens.get(i));
         }
-        return encoding.decode(head);
+        return stripBrokenTail(encoding.decode(head));
+    }
+
+    /**
+     * 按**语义块边界**截断（2026-11-09 新增，缺陷 6）。
+     *
+     * <h3>为什么不能直接用 {@link #truncate}</h3>
+     *
+     * <p>{@code HybridRetriever.toContext} 花了大段注释论证「半句话比没有更糟」，
+     * 为此专门选了「整块丢弃」而不是事后 substring。但上层 {@code capToolResult}
+     * 又用 token 硬切一刀 —— 两层都截断、粒度不同，上层是最后一道，一定赢，
+     * 于是「每条参考资料都完整」的承诺在最外层被破掉。
+     *
+     * <p>典型断头：
+     *
+     * <pre>
+     * 【参考资料5】(来源: 灵山胜境介绍)
+     * 灵山大佛通高 88 米，其中佛体 79 米、莲花瓣 9 米，加上台基
+     * </pre>
+     *
+     * <p>模型读到的是「通高 88 米」这个事实，但后半句「总高 101.5 米」没了 ——
+     * 它不会意识到这条资料不完整。
+     *
+     * <h3>怎么做</h3>
+     *
+     * <p>从后往前找块标记（{@code 【参考资料}），取「能装进预算的最后一块之前」。
+     * 非分块结构（天气、票价这类短文本）退化为普通的 token 截断 ——
+     * 它们本来就不会超，退化路径基本用不到。
+     *
+     * @param blockMarker 块标记前缀，例如 {@code 【参考资料}
+     */
+    public String truncateAtBlockBoundary(String text, int maxTokens, String blockMarker) {
+        if (text == null || text.isEmpty() || maxTokens <= 0) {
+            return "";
+        }
+        if (count(text) <= maxTokens) {
+            return text;
+        }
+        if (blockMarker == null || blockMarker.isEmpty()) {
+            return truncate(text, maxTokens);
+        }
+
+        java.util.List<Integer> starts = new java.util.ArrayList<>();
+        int idx = text.indexOf(blockMarker);
+        while (idx >= 0) {
+            starts.add(idx);
+            idx = text.indexOf(blockMarker, idx + blockMarker.length());
+        }
+        if (starts.isEmpty()) {
+            return truncate(text, maxTokens);   // 不是分块结构
+        }
+
+        // 从后往前试：能不能保住前 k 块（k 从「除最后一块外的全部」递减到 1）
+        for (int k = starts.size() - 1; k >= 1; k--) {
+            String candidate = text.substring(0, starts.get(k)).stripTrailing();
+            if (!candidate.isEmpty() && count(candidate) <= maxTokens) {
+                return candidate;
+            }
+        }
+        // 连第一块都装不下：退回 token 截断（此时「完整性」已无从谈起）
+        return truncate(text, maxTokens);
+    }
+
+    /**
+     * 去掉 decode 出来末尾的残缺字节。
+     *
+     * <p>BPE 的 token 边界**不等于字符边界** —— 一个汉字可能被切成 2~3 个 token，
+     * 取前 N 个 token 再 decode 时，最后一个字符可能只还原出一半，
+     * 表现为 U+FFFD（替换字符，俗称「问号方块」）。
+     *
+     * <p>不处理的话，截断结果会带着一个 � 出现在模型上下文里。
+     */
+    private static String stripBrokenTail(String text) {
+        if (text == null || text.isEmpty()) {
+            return "";
+        }
+        int end = text.length();
+        while (end > 0 && text.charAt(end - 1) == '\uFFFD') {
+            end--;
+        }
+        return text.substring(0, end);
     }
 }

@@ -153,6 +153,24 @@ public class AgentMetrics {
         registry.counter("scenic.agent.tool.failures", "tool", safeTag(toolName)).increment();
     }
 
+    /**
+     * 2026-11-09（缺陷 7）· RAG 检索的「检索了几条 / 注入了几条」。
+     *
+     * <p><b>为什么线上要看这个</b>：{@code HybridRetriever.buildPromptContext}
+     * 已经把 {@code (text, injected, retrieved)} 都返回了，但生产路径只取 text ——
+     * 线上日志只有「命中 2371 字」，看不到「检索 5 条、注入 4 条」。
+     *
+     * <p>后果：下次配置漂移（比如 top-k 改成 8 但预算没跟上），
+     * **评测能发现，线上毫无信号**。而上一轮修的正是「静默不一致」。
+     *
+     * <p>用 DistributionSummary 而不是 Counter：要的是分布（平均、最大），
+     * 「注入条数一直等于 5」本身就是配置健康的证据。
+     */
+    public void ragContext(int injected, int retrieved) {
+        registry.summary("scenic.rag.injected_chunks", "unit", "chunks").record(injected);
+        registry.summary("scenic.rag.retrieved_chunks", "unit", "chunks").record(retrieved);
+    }
+
     // ───────────────────────── HTTP / 请求级 ─────────────────────────
 
     /**

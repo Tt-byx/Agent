@@ -1,5 +1,6 @@
 package com.scenic.ai.rag.retrieve;
 
+import com.scenic.ai.util.TokenCounter;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 
@@ -41,7 +42,24 @@ public class HybridRetriever {
     private final Reranker reranker;
     private final int topK;
     private final int poolSize;
-    private final int maxContextChars;
+
+    /**
+     * 注入提示词的 RAG 上下文预算，**token 口径**（2026-11-09 从字符改过来，缺陷 4）。
+     *
+     * <p>原先这里是字符数（{@code max-context-chars: 2500}），而 Agent 侧的
+     * {@code max-tokens / max-tool-tokens} 都是 token —— 同一个上下文被两把尺子量：
+     * <ul>
+     *   <li>中文：1 字 ≈ 1 token，2500 字 ≈ 2500 token，基本对得上；</li>
+     *   <li>英文：1 字符 ≈ 0.25 token，2500 字符只有 600~700 token → 浪费 2/3 预算；</li>
+     *   <li>公式/表格/生僻字：可能反过来超 3000，直接撞上工具结果上限被砍。</li>
+     * </ul>
+     * 单位不统一时，同一份 2500 字的资料可能只用掉 1/4 预算，也可能超预算被截断。
+     *
+     * <p>改成 token 后，{@code capToolResult} 那边不需要「2500 字 ≈ 2500 token」
+     * 这种口口相传的换算了 —— 两处用的是同一个 {@link TokenCounter}。
+     */
+    private final int maxContextTokens;
+    private final TokenCounter tokenCounter;
     private final Mode defaultMode;
 
     public HybridRetriever(RagRetriever vectorRetriever,
@@ -49,16 +67,18 @@ public class HybridRetriever {
                            Reranker reranker,
                            @org.springframework.beans.factory.annotation.Value("${rag.top-k:5}") int topK,
                            @org.springframework.beans.factory.annotation.Value("${rag.pool-size:20}") int poolSize,
-                           @org.springframework.beans.factory.annotation.Value("${rag.max-context-chars:2500}") int maxContextChars,
-                           @org.springframework.beans.factory.annotation.Value("${rag.mode:hybrid+rerank}") String modeName) {
+                           @org.springframework.beans.factory.annotation.Value("${rag.max-context-tokens:3200}") int maxContextTokens,
+                           @org.springframework.beans.factory.annotation.Value("${rag.mode:hybrid+rerank}") String modeName,
+                           TokenCounter tokenCounter) {
         this.vectorRetriever = vectorRetriever;
         this.bm25Index = bm25Index;
         this.reranker = reranker;
         this.topK = topK;
         this.poolSize = Math.max(poolSize, topK);
-        this.maxContextChars = maxContextChars;
+        this.maxContextTokens = maxContextTokens;
+        this.tokenCounter = tokenCounter;
         this.defaultMode = parseMode(modeName);
-        log.info("混合检索默认模式: {}", defaultMode);
+        log.info("混合检索默认模式: {}，上下文预算 {} token", defaultMode, maxContextTokens);
     }
 
     /**
@@ -96,8 +116,10 @@ public class HybridRetriever {
      * @param text      真正拼进提示词的文本
      * @param injected  真正拼进去的块（预算内、内容完整）
      * @param retrieved 检索一共返回了几条（injected 可能因为预算少于它）
+     * @param tokens    注入文本的 token 数（2026-11-09 新增，让线上日志能报 token 而不是字符）
      */
-    public record PromptContext(String text, List<RagRetriever.RetrievedChunk> injected, int retrieved) {}
+    public record PromptContext(String text, List<RagRetriever.RetrievedChunk> injected,
+                                int retrieved, int tokens) {}
 
     /** 按配置的默认模式构建提示词上下文 */
     public PromptContext buildPromptContext(String query) {
@@ -115,8 +137,8 @@ public class HybridRetriever {
     public PromptContext buildPromptContext(String query, Mode mode) {
         List<RagRetriever.RetrievedChunk> chunks = retrieve(query, mode);
         List<RagRetriever.RetrievedChunk> injected = new ArrayList<>();
-        String text = toContext(chunks, maxContextChars, injected);
-        return new PromptContext(text, injected, chunks.size());
+        String text = toContext(chunks, maxContextTokens, injected);
+        return new PromptContext(text, injected, chunks.size(), tokenCounter.count(text));
     }
 
 
@@ -207,9 +229,14 @@ public class HybridRetriever {
      * 比少给一条参考资料更糟：它看起来像一条完整信息，但语义不完整。
      *
      * <p>现在逐块累加，放不下就停在这一块之前。这样每一条注入的参考资料都是完整的。
+     *
+     * <p><b>2026-11-09（缺陷 4）</b>：预算单位从「字符」改成「token」。
+     * 同一段上下文原先被两把尺子量（这边字符、Agent 侧 token）：
+     * 中文 1 字 ≈ 1 token 勉强对得上，英文 1 字符只有 0.25 token（浪费 2/3 预算），
+     * 公式/表格又可能反过来超限。现在两处都走 {@link TokenCounter}。
      */
-    public String toContext(List<RagRetriever.RetrievedChunk> chunks, int maxContextChars) {
-        return toContext(chunks, maxContextChars, new ArrayList<>());
+    public String toContext(List<RagRetriever.RetrievedChunk> chunks, int maxContextTokens) {
+        return toContext(chunks, maxContextTokens, new ArrayList<>());
     }
 
     /**
@@ -222,7 +249,7 @@ public class HybridRetriever {
      * 一起打出来。原来只有一句 INFO「自第 4 条起放不下」，压测和线上根本看不见 ——
      * 配置写 top-k=5、实际注入 3 条这种事，就这么静默了很久。
      */
-    public String toContext(List<RagRetriever.RetrievedChunk> chunks, int maxContextChars,
+    public String toContext(List<RagRetriever.RetrievedChunk> chunks, int maxContextTokens,
                             List<RagRetriever.RetrievedChunk> injected) {
         if (chunks.isEmpty()) {
             return "";
@@ -232,19 +259,22 @@ public class HybridRetriever {
         for (int i = 0; i < chunks.size(); i++) {
             RagRetriever.RetrievedChunk chunk = chunks.get(i);
             String block = "【参考资料" + (i + 1) + "】(来源: " + chunk.docTitle() + ")\n" + chunk.text();
-            int cost = block.length() + (sb.length() > 0 ? 2 : 0);
-            if (used + cost > maxContextChars) {
+            // 2026-11-09（缺陷 4）：按 token 计，不再按字符。
+            // 分隔符 "\n\n" 在 cl100k 里约 1 个 token，这里按 2 保守算（宁多留余量）。
+            int cost = tokenCounter.count(block) + (sb.length() > 0 ? 2 : 0);
+            if (used + cost > maxContextTokens) {
                 if (sb.length() == 0) {
                     // 第一条就超预算：仍然给它，否则「预算配小了」会变成「完全没有参考资料」。
                     // 这是唯一保留的「超预算」路径，属于配置异常时的兜底。
-                    log.warn("上下文预算 {} 字小于最小切片（{} 字），仍注入第一条", maxContextChars, cost);
+                    log.warn("RAG 上下文预算 {} token 小于最小切片（{} token），仍注入第一条",
+                            maxContextTokens, cost);
                     sb.append(block);
                     if (injected != null) {
                         injected.add(chunk);
                     }
                 } else {
-                    log.warn("RAG 上下文预算 {} 字：检索 {} 条，只注入 {} 条（自第 {} 条起放不下）",
-                            maxContextChars, chunks.size(), i, i + 1);
+                    log.warn("RAG 上下文预算 {} token：检索 {} 条，只注入 {} 条（自第 {} 条起放不下）",
+                            maxContextTokens, chunks.size(), i, i + 1);
                 }
                 break;
             }
