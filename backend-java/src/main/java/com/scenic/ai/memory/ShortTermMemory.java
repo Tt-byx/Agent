@@ -46,19 +46,42 @@ public class ShortTermMemory {
                     + "return 1",
             Long.class);
 
+    /**
+     * 2026-11-09 · 回填脚本：**只在 key 不存在时**写入。
+     *
+     * <p>为什么必须是「不存在才写」而不是直接 RPUSH：
+     * 回源是「读 Redis 失败 → 查库 → 写回 Redis」三步，中间有窗口。
+     * 如果 A 查库期间 B 已经往 key 里写了新消息，A 回来再 RPUSH 就会**重复追加**；
+     * 如果 A 用 DEL + RPUSH 覆盖，则会**丢掉 B 刚写的那条**。
+     * 用 EXISTS 守卫后：谁先到谁生效，后来的直接放弃回填（本轮照样用查库结果回答）。
+     *
+     * <p>参数：ARGV[1] = TTL 秒，ARGV[2..] = 消息 JSON。
+     */
+    private static final DefaultRedisScript<Long> BACKFILL_SCRIPT = new DefaultRedisScript<>(
+            "if redis.call('EXISTS', KEYS[1]) == 1 then return 0 end "
+                    + "for i = 2, #ARGV do redis.call('RPUSH', KEYS[1], ARGV[i]) end "
+                    + "redis.call('EXPIRE', KEYS[1], ARGV[1]) "
+                    + "return 1",
+            Long.class);
+
     private final StringRedisTemplate redis;
     private final ObjectMapper objectMapper;
+    /** 持久底座：Redis 过期后从这里恢复（2026-11-09 新增） */
+    private final ConversationHistoryStore historyStore;
     private final int maxTurns;
 
     public record Turn(String role, String content) {}
 
     public ShortTermMemory(StringRedisTemplate redis,
                            ObjectMapper objectMapper,
+                           ConversationHistoryStore historyStore,
                            @Value("${memory.short-term.max-turns:10}") int maxTurns) {
         this.redis = redis;
         this.objectMapper = objectMapper;
+        this.historyStore = historyStore;
         this.maxTurns = Math.max(maxTurns, 1);
-        log.info("短期记忆就绪：滑窗 {} 轮（窗口容量 {} 条消息）", maxTurns, windowSize());
+        log.info("短期记忆就绪：滑窗 {} 轮（窗口容量 {} 条消息），Redis 未命中时回源 MySQL",
+                maxTurns, windowSize());
     }
 
     /**
@@ -104,7 +127,9 @@ public class ShortTermMemory {
             String key = KEY_PREFIX + sessionId;
             Long size = redis.opsForList().size(key);
             if (size == null || size == 0) {
-                return result;
+                // 2026-11-09：Redis 里没有（24h 过期 / 换实例 / 首次访问）→ 回源 MySQL。
+                // 这是「几天后回到同一个会话窗口还能接着聊」的关键一步。
+                return recoverFromDb(sessionId, turns);
             }
             long start = Math.max(0L, size - turns * 2L);
             List<String> raw = redis.opsForList().range(key, start, size - 1);
@@ -119,9 +144,72 @@ public class ShortTermMemory {
             }
         } catch (Exception e) {
             RedisShortCircuitException.rethrowIf(e);   // 短路必须冒泡，不能被降级逻辑吞掉
-            log.warn("短期记忆读取失败（降级为无记忆）: {}", e.getMessage());
+            log.warn("短期记忆读取失败，尝试从数据库恢复: {}", e.getMessage());
+            // Redis 抖动（非短路）时不要直接「降级为无记忆」——库里的历史还在，读它更好
+            return recoverFromDb(sessionId, turns);
         }
         return alignToTurnBoundary(result);
+    }
+
+    /**
+     * Redis 未命中时的回源：查 MySQL → 回填 Redis → 返回。
+     *
+     * <p>回填的意义不只是「让下一次快」——它还让后续的 {@code append} / {@code drain}
+     * 有一个连续的 list 可操作。否则这一轮用的是查库结果，下一轮 append 却写进一个空 list，
+     * 滑窗就从「10 轮」退化成「1 轮」。
+     */
+    private List<Turn> recoverFromDb(String sessionId, int turns) {
+        try {
+            List<Turn> loaded = historyStore.loadRecentTurns(sessionId, turns * 2);
+            if (loaded.isEmpty()) {
+                return List.of();
+            }
+            List<Turn> usable = dropTrailingUser(loaded);
+            backfillRedis(sessionId, usable);
+            log.info("[MEMORY] 会话记忆从数据库恢复：{} 条消息（Redis 已过期或未预热）", usable.size());
+            return alignToTurnBoundary(usable);
+        } catch (Exception e) {
+            RedisShortCircuitException.rethrowIf(e);
+            log.warn("会话记忆恢复失败（降级为无记忆）: {}", e.getMessage());
+            return List.of();
+        }
+    }
+
+    /**
+     * 丢掉结尾孤立的 user 消息。
+     *
+     * <p>数据库里可能出现「有提问、没有回答」的尾巴：模型调用失败（MODEL_ERROR）时
+     * {@code ChatServiceImpl} 不落 assistant 消息（避免把错误话术当成真实回答）。
+     * 这条 user 如果被带进滑窗，模型会看到一句**没人回应**的提问，
+     * 而本轮又会追加一条新的 user —— 连续两条用户消息，语义混乱。
+     */
+    private static List<Turn> dropTrailingUser(List<Turn> turns) {
+        if (!turns.isEmpty() && "user".equals(turns.get(turns.size() - 1).role())) {
+            return new ArrayList<>(turns.subList(0, turns.size() - 1));
+        }
+        return turns;
+    }
+
+    /** 回填 Redis（EXISTS 守卫，避免覆盖并发写入的新消息） */
+    private void backfillRedis(String sessionId, List<Turn> turns) {
+        if (turns.isEmpty()) {
+            return;
+        }
+        try {
+            List<String> args = new ArrayList<>(turns.size() + 1);
+            args.add(String.valueOf(TTL.toSeconds()));
+            for (Turn turn : turns) {
+                args.add(objectMapper.writeValueAsString(turn));
+            }
+            Long written = redis.execute(BACKFILL_SCRIPT,
+                    java.util.List.of(KEY_PREFIX + sessionId), args.toArray());
+            if (written != null && written == 0L) {
+                log.debug("[MEMORY] 回源期间 Redis 已被并发写入，跳过回填（不覆盖新消息）");
+            }
+        } catch (Exception e) {
+            RedisShortCircuitException.rethrowIf(e);
+            log.warn("会话记忆回填 Redis 失败（本次直接使用数据库结果）: {}", e.getMessage());
+        }
     }
 
     /**
