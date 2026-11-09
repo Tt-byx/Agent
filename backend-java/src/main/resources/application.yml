@@ -179,6 +179,13 @@ agent:
   tool:
     timeout-ms: 15000
     max-attempts: 2
+  # 2026-11-09 · 上下文预算（token 口径，取代原来的 max-chars）。
+  # 预算覆盖「人设 + 长期偏好 + 摘要 + 历史消息」，超出时从最旧的轮次开始整条丢弃。
+  # 4000 token 约等于原来 6000 字符（中文 cl100k_base 约 1 token ≈ 1.5 字）。
+  # 原来的算法是「剩余字符 / 每条 200 字」估算能放几条 —— 长回答和「你好」
+  # 被当成同样大小，裁剪结果和实际占用脱节，这是换成真实计数的原因。
+  context:
+    max-tokens: 4000
   # 整轮任务的整体超时（秒）
   timeout-seconds: 120
   system-prompt: prompts/scenic-agent-system.txt

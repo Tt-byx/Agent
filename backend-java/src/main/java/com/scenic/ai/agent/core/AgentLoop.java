@@ -4,6 +4,7 @@ import com.scenic.ai.gateway.AgentMetrics;
 import com.scenic.ai.gateway.SemanticCache;
 import com.scenic.ai.memory.LongTermMemory;
 import com.scenic.ai.memory.ShortTermMemory;
+import com.scenic.ai.util.TokenCounter;
 import dev.langchain4j.agent.tool.ToolExecutionRequest;
 import dev.langchain4j.data.message.AiMessage;
 import dev.langchain4j.data.message.ChatMessage;
@@ -100,8 +101,15 @@ public class AgentLoop {
     private final int maxSteps;
     private final long timeoutSeconds;
     private final int maxToolsPerStep;
-    /** Wave 6 · 系统提示词的字符预算（超出则按优先级收敛短期滑窗） */
-    private final int maxContextChars;
+    /**
+     * 上下文 token 预算（2026-11-09 起统一为 token 口径，原先是字符）。
+     *
+     * <p>预算覆盖「system 固定部分（人设 + 长期偏好 + 摘要）+ 历史消息」，
+     * 超出时从**最旧的轮次**开始丢弃。人设不可丢，所以历史拿到的永远是剩余预算。
+     */
+    private final int maxContextTokens;
+    /** token 估算器（cl100k_base），用于预算计算与裁剪 */
+    private final TokenCounter tokenCounter;
     /** Wave 5 · 流式路径专用（SSE）；同步路径仍用 chatModel */
     private final StreamingChatModel streamingChatModel;
     /** 2026-10-29（D13）· 摘要异步执行（单线程，保证同一会话的摘要串行、不互相覆盖） */
@@ -118,7 +126,8 @@ public class AgentLoop {
                      @Value("${agent.max-steps:6}") int maxSteps,
                      @Value("${agent.timeout-seconds:120}") long timeoutSeconds,
                      @Value("${agent.max-tools-per-step:4}") int maxToolsPerStep,
-                     @Value("${agent.context.max-chars:6000}") int maxContextChars,
+                     @Value("${agent.context.max-tokens:4000}") int maxContextTokens,
+                     TokenCounter tokenCounter,
                      @Value("${agent.system-prompt:prompts/scenic-agent-system.txt}") String systemPromptPath)
             throws IOException {
         this.chatModel = chatModel;
@@ -133,8 +142,11 @@ public class AgentLoop {
         this.timeoutSeconds = timeoutSeconds;
         // Wave 1 · 单步工具上限：模型一次返回过多工具调用会放大延迟与成本
         this.maxToolsPerStep = Math.max(1, maxToolsPerStep);
-        // Wave 6 · 上下文预算：至少留 1000 字，否则连人设都放不下
-        this.maxContextChars = Math.max(1000, maxContextChars);
+        // 上下文预算：下限 256 token。配置写错（比如填了 0）时不至于把历史全关掉，
+        // 但也不设太高 —— 人设本身就占 ~1000 token，预算小于它时历史自然是空的，
+        // 那是正确降级（人设必留），不需要在这里兜。
+        this.maxContextTokens = Math.max(256, maxContextTokens);
+        this.tokenCounter = tokenCounter;
         // 从 classpath（类路径）中读取一个文本文件，把它的全部内容作为字符串加载到内存，赋值给 baseSystemPrompt 字段
         this.baseSystemPrompt = new ClassPathResource(systemPromptPath)
                 .getContentAsString(StandardCharsets.UTF_8);
@@ -173,9 +185,15 @@ public class AgentLoop {
         }
         metrics.cacheMiss();
 
-        // ===== P8：组装带记忆的系统提示词 =====
+        // ===== 组装上下文：system 文本 → 历史结构化消息 → 本轮问题 =====
+        // 2026-11-09：近期对话不再拼进 system 文本，而是还原成真实的
+        // UserMessage / AiMessage 按顺序排进消息数组。模型不必再从「游客: …」这种
+        // 文字前缀里推断谁说的，轮次结构由消息本身的 role 表达。
+        String systemText = buildSystemMessage(systemPrompt, sessionId, memoryKey, userMessage);
         List<ChatMessage> messages = new ArrayList<>();
-        messages.add(SystemMessage.from(buildSystemMessage(systemPrompt, sessionId, memoryKey, userMessage)));
+        messages.add(SystemMessage.from(systemText));
+        messages.addAll(loadRecentMessages(sessionId,
+                maxContextTokens - tokenCounter.count(systemText)));
         messages.add(UserMessage.from(userMessage));
 
         List<Step> trace = new ArrayList<>();
@@ -362,9 +380,13 @@ public class AgentLoop {
         }
         metrics.cacheMiss();
 
-        String systemMessage = buildSystemMessage(baseSystemPrompt, sessionId, memoryKey, question);
+        // 与同步路径同一套三段式（见 runWith）：改了这里必须同步改那里，
+        // 否则流式与非流式看到的历史结构不一致，同一个问题两条路径答得不一样。
+        String systemText = buildSystemMessage(baseSystemPrompt, sessionId, memoryKey, question);
         List<ChatMessage> messages = new ArrayList<>();
-        messages.add(SystemMessage.from(systemMessage));
+        messages.add(SystemMessage.from(systemText));
+        messages.addAll(loadRecentMessages(sessionId,
+                maxContextTokens - tokenCounter.count(systemText)));
         messages.add(UserMessage.from(question));
 
         List<Step> trace = new ArrayList<>();
@@ -523,21 +545,23 @@ public class AgentLoop {
     }
 
     /**
-     * 组装带记忆的系统提示词：
-     * 基础人设与规则 + 长期偏好（跨会话）+ 短期摘要与本轮上下文（会话内）。
-     */
-    /**
-     * 组装带记忆的系统提示词。
+     * 组装 system 文本：**人设 + 长期偏好 + 会话摘要**（都是纯文本，留在 system 里）。
      *
-     * 优先级：基础人设（必留）→ 长期偏好（跨会话，按 memoryKey）→ 会话摘要 → 最近若干轮（按 sessionId）。
+     * <p>优先级：基础人设（必留）→ 长期偏好（跨会话，按 memoryKey）→ 会话摘要（按 sessionId）。
      *
-     * Wave 6 修正两处：
-     *   ① **短期记忆与摘要改按 sessionId 读写**。原先这里用 memoryKey 读取，而
-     *      {@link #rememberTurn} 是按 sessionId 写入的 —— 只要两者不同
-     *      （登录用户的 memoryKey 是 {@code user:{id}}，必然不等于会话 ID），
-     *      短期记忆就永远读不到、形同虚设。
-     *   ② **按 token 预算动态收敛滑窗**：固定部分（人设 + 偏好 + 摘要）先占位，
-     *      剩余预算决定还能带几轮对话，避免长会话把上下文撑爆。
+     * <h3>2026-11-09 · 近期对话从 system 里搬走</h3>
+     *
+     * <p>本方法原来还负责把最近几轮拼成「游客: …／导游: …」的文本塞进 system。
+     * 那样做的问题：模型看到的是一段**带角色前缀的散文**，它得自己从文字里推断
+     * 「哪句是用户说的、哪句是自己答的」，而对话轮次本该由消息结构本身表达。
+     * 现在近期轮次由 {@link #loadRecentMessages} 返回结构化的
+     * {@code UserMessage} / {@code AiMessage}，按真实顺序排进消息数组。
+     *
+     * <p>所以本方法只剩「准备静态背景」这一件事，返回值**不含任何历史对话**。
+     *
+     * <p>Wave 6 留下的约束仍在：短期记忆与摘要都按 <b>sessionId</b> 读写
+     * （不能用 memoryKey —— 登录用户的 memoryKey 是 {@code user:{id}}，永远不等于会话 ID，
+     * 那样短期记忆会形同虚设）。
      */
     private String buildSystemMessage(String basePrompt, String sessionId, String memoryKey, String query) {
         StringBuilder sb = new StringBuilder(basePrompt);
@@ -552,32 +576,101 @@ public class AgentLoop {
             }
         }
 
-        // 2) 会话摘要与短期滑窗（会话内上下文，按 sessionId）
+        // 2) 会话摘要（会话内上下文，按 sessionId）
         String summary = shortTermMemory.summary(sessionId);
-        List<ShortTermMemory.Turn> recent = shortTermMemory.recent(sessionId);
-
         if (summary != null && !summary.isBlank()) {
             sb.append("\n\n【本会话此前内容的摘要】\n").append(summary).append('\n');
         }
 
-        if (!recent.isEmpty()) {
-            // Wave 6 · token 预算：每条最多 200 字（见 abbreviate），据此算出剩余预算能放几条
-            int remainingChars = Math.max(0, maxContextChars - sb.length());
-            int maxMessages = Math.max(2, remainingChars / 200);
-            int fromIndex = Math.max(0, recent.size() - maxMessages);
-            List<ShortTermMemory.Turn> window = recent.subList(fromIndex, recent.size());
-            if (fromIndex > 0) {
-                metrics.degrade("context_trim");
-                log.info("上下文预算 {} 字：短期滑窗由 {} 条收敛为最近 {} 条",
-                        maxContextChars, recent.size(), window.size());
-            }
-            sb.append("\n\n【本会话最近几轮对话】\n");
-            for (ShortTermMemory.Turn turn : window) {
-                sb.append(turn.role().equals("user") ? "游客: " : "导游: ")
-                        .append(abbreviate(turn.content(), 200)).append('\n');
+        return sb.toString();
+    }
+
+    /**
+     * 读取近期对话并映射成**结构化消息**（2026-11-09 新增）。
+     *
+     * <p>职责单一：Redis 里的 {@link ShortTermMemory.Turn} → {@code UserMessage} / {@code AiMessage}。
+     * 数据来源、轮次边界对齐都复用 {@link ShortTermMemory#recent}（它内部已经做了
+     * {@code alignToTurnBoundary}），这里只多做一件事：**按 token 预算裁掉最旧的轮次**。
+     *
+     * <p>为什么不截断单条内容：截断会制造「半句话」，模型可能把被截断的回答当成完整事实
+     * （D23 在 RAG 侧修过同类问题）。预算控制改用「整条丢弃」——宁可少几轮，
+     * 也不要留半条。代价是单条特别长时会占掉较多预算，由 {@link #selectWindow} 的
+     * 「至少保留最近 1 轮」兜底。
+     *
+     * @param tokenBudget 可用的 token 预算（已经扣掉 system 固定部分），≤0 表示没有余量
+     */
+    private List<ChatMessage> loadRecentMessages(String sessionId, int tokenBudget) {
+        List<ShortTermMemory.Turn> turns = shortTermMemory.recent(sessionId);
+        if (turns.isEmpty()) {
+            return List.of();
+        }
+
+        List<ShortTermMemory.Turn> window = selectWindow(turns, tokenBudget, tokenCounter::count);
+        if (window.size() < turns.size()) {
+            metrics.degrade("context_trim");
+            log.info("上下文预算 {} token：短期滑窗由 {} 条收敛为最近 {} 条",
+                    tokenBudget, turns.size(), window.size());
+        }
+
+        List<ChatMessage> result = new ArrayList<>(window.size());
+        for (ShortTermMemory.Turn turn : window) {
+            if ("user".equals(turn.role())) {
+                result.add(UserMessage.from(turn.content()));
+            } else {
+                // langchain4j 1.20.1 里这个类叫 AiMessage（更新版本才改名为 AssistantMessage）。
+                // 用 AiMessage 而非 AssistantMessage，是因为项目现有 import 与 AgentLoop
+                // 其余位置（step 循环里取 aiMessage）都基于它，混用会多一层类型转换。
+                result.add(AiMessage.from(turn.content()));
             }
         }
-        return sb.toString();
+        return result;
+    }
+
+    /**
+     * 按 token 预算从**最新往回**选一段窗口。
+     *
+     * <p>三条规则，按优先级：
+     *
+     * <ol>
+     *   <li><b>新的优先</b>：从最后一条往前累加，装不下就停 —— 越近的对话越相关。</li>
+     *   <li><b>至少保留最近 1 轮</b>（2 条）：预算配得再小，也要让模型看到刚才说了什么，
+     *       否则「那它门票多少钱」这类追问会彻底失去指代对象。</li>
+     *   <li><b>窗口必须以 user 开头</b>：裁剪的落点可能正好在一条 assistant 上，
+     *       那就成了一段「导游先说一句、没有对应的提问」的历史（D20 修过同一个坑，
+     *       这里在裁剪后重新对齐一次，因为裁剪会破坏 {@code recent()} 已经对齐好的边界）。</li>
+     * </ol>
+     *
+     * <p>包级可见 + 计数器作为参数传入（{@code ToIntFunction}），是为了能脱离 Redis 单测：
+     * 裁剪逻辑是这次改造里唯一有分支的地方，值得有测试盯着。
+     *
+     * @param turns   按时间正序的轮次（最旧 → 最新）
+     * @param budget  token 预算
+     * @param counter 文本 → token 数的估算函数
+     */
+    static List<ShortTermMemory.Turn> selectWindow(List<ShortTermMemory.Turn> turns, int budget,
+                                                   java.util.function.ToIntFunction<String> counter) {
+        if (turns == null || turns.isEmpty()) {
+            return List.of();
+        }
+
+        int used = 0;
+        int from = turns.size();
+        for (int i = turns.size() - 1; i >= 0; i--) {
+            int cost = counter.applyAsInt(turns.get(i).content());
+            int kept = turns.size() - i;          // 含当前这条，已经保留的条数
+            // kept > 2 才检查预算：最近 2 条（1 轮）无条件保留
+            if (kept > 2 && used + cost > budget) {
+                break;
+            }
+            used += cost;
+            from = i;
+        }
+
+        // 对齐到 user 边界：窗口开头是 assistant 时往后挪（丢弃这条没有提问的回答）
+        while (from < turns.size() && "assistant".equals(turns.get(from).role())) {
+            from++;
+        }
+        return turns.subList(from, turns.size());
     }
 
     /**

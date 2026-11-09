@@ -49,9 +49,9 @@ agent:
   debug-tools:
     enabled: false
   max-steps: 6
-  # 生产上下文预算收紧（省 token 成本）
+  # 生产上下文预算收紧（省 token 成本）：3500 token ≈ 原来的 5000 字符
   context:
-    max-chars: 5000
+    max-tokens: 3500
 
 mcp:
   # MCP 端点的配额对客户端更宽松（一次会话会连续调多个工具），

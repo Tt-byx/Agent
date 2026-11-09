@@ -114,6 +114,25 @@
             <optional>true</optional>
         </dependency>
 
+        <!--
+            jtokkit · BPE token 计数
+
+            2026-11-09 引入。原来上下文预算按「字符数 / 每条 200 字」估算能放几条历史，
+            两个问题：
+              1. 中文一个汉字平均 1~2 token，字符数和 token 数不是线性关系，
+                 不同内容（中文/英文/数字/符号）偏差能到 2 倍；
+              2. 按条数而不是按内容算，一条 800 字的长回答和一条 20 字的「你好」
+                 被当成同样大小 —— 这就是「按条数裁剪不可靠」。
+
+            用 cl100k_base（GPT-4 系 BPE）做估算。DeepSeek 的 tokenizer 不是同一套，
+            但同为 BPE 家族，量级足够准，不需要联网下载词表。
+        -->
+        <dependency>
+            <groupId>com.knuddels</groupId>
+            <artifactId>jtokkit</artifactId>
+            <version>1.1.0</version>
+        </dependency>
+
         <!-- Apache POI (xlsx 解析) -->
         <dependency>
             <groupId>org.apache.poi</groupId>
