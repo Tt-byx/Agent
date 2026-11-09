@@ -80,14 +80,19 @@ public class RagEvalRunner {
                                double mrr) {}
 
     /**
-     * @param byCategory 按分类统计的指标（**只对线上实际使用的模式计算**，见 modeKey）
-     * @param modeKey    分类统计所依据的模式，避免「不知道这个分类表是哪个策略的」
+     * @param k            配置里的 top-k（**不是**实际注入条数，对照用）
+     * @param avgInjected  每种模式「平均实际注入了几条」—— 这是 2026-11-09 新增的口径。
+     *                     配置写 top-k=5、预算只能装 3 条时，这里会显示 3.x，
+     *                     一眼就能看出「检索到的」和「模型看到的」不是一个数。
+     * @param byCategory   按分类统计的指标（**只对线上实际使用的模式计算**，见 modeKey）
+     * @param modeKey      分类统计所依据的模式，避免「不知道这个分类表是哪个策略的」
      */
     public record Report(int total,
                          int k,
                          Map<String, Double> recallAtK,
                          Map<String, Double> hitAt1,
                          Map<String, Double> mrr,
+                         Map<String, Double> avgInjected,
                          List<CategoryStat> byCategory,
                          String modeKey,
                          List<Detail> details) {}
@@ -136,23 +141,34 @@ public class RagEvalRunner {
         Map<String, List<Integer>> ranksByMode = new LinkedHashMap<>();
         modes.keySet().forEach(key -> ranksByMode.put(key, new ArrayList<>()));
 
+        // 2026-11-09（缺陷 1/2）：每种模式「实际注入提示词」的条数。
+        // 配置写 top-k=5，预算只能装 3 条时，这里会显示 3.x —— 让口径差异无处可藏。
+        Map<String, List<Integer>> injectedCounts = new LinkedHashMap<>();
+        modes.keySet().forEach(key -> injectedCounts.put(key, new ArrayList<>()));
+
         List<Detail> details = new ArrayList<>();
         for (Item item : items) {
             Map<String, Integer> firstHitRank = new LinkedHashMap<>();
             for (Map.Entry<String, HybridRetriever.Mode> entry : modes.entrySet()) {
                 int rank = -1;
                 try {
-                    List<RagRetriever.RetrievedChunk> chunks =
-                            hybridRetriever.retrieve(item.question(), entry.getValue());
-                    for (int i = 0; i < chunks.size() && i < K; i++) {
-                        if (chunks.get(i).text().contains(item.expectedFact())) {
+                    // 2026-11-09（缺陷 2）：改用 buildPromptContext —— 只看**真正拼进提示词**
+                    // 的块。原来调 retrieve() 拿 top-k 条自己数，而生产只注入预算内的前几条，
+                    // 落在第 4、5 位的命中线上等于没命中，Recall@5 因此系统性高估。
+                    HybridRetriever.PromptContext ctx =
+                            hybridRetriever.buildPromptContext(item.question(), entry.getValue());
+                    List<RagRetriever.RetrievedChunk> injected = ctx.injected();
+                    for (int i = 0; i < injected.size(); i++) {
+                        if (injected.get(i).text().contains(item.expectedFact())) {
                             rank = i + 1;
                             break;
                         }
                     }
+                    injectedCounts.get(entry.getKey()).add(injected.size());
                 } catch (Exception e) {
                     RedisShortCircuitException.rethrowIf(e);   // 短路必须冒泡，不能被降级逻辑吞掉
                     log.warn("评测第 {} 条（{}）失败: {}", item.no(), entry.getKey(), e.getMessage());
+                    injectedCounts.get(entry.getKey()).add(0);
                 }
                 firstHitRank.put(entry.getKey(), rank);
                 ranksByMode.get(entry.getKey()).add(Math.max(rank, 0));
@@ -207,8 +223,15 @@ public class RagEvalRunner {
             log.info("  分类 {}（{}题）: Recall={} Hit@1={} MRR={}",
                     c.category(), c.count(), c.recallAtK(), c.hitAt1(), c.mrr());
         }
+        // 实际注入条数：配置 top-k=5 但预算装不下时，这里会低于 5
+        Map<String, Double> avgInjected = new LinkedHashMap<>();
+        for (Map.Entry<String, List<Integer>> entry : injectedCounts.entrySet()) {
+            avgInjected.put(entry.getKey(), round(entry.getValue().stream()
+                    .mapToInt(Integer::intValue).average().orElse(0)));
+        }
+        log.info("评测完成：top-k 配置={} | 实际注入条数={}", K, avgInjected);
         return new Report(items.size(), K, recallAtK, hitAt1, mrr,
-                byCategory, primaryKey, details);
+                avgInjected, byCategory, primaryKey, details);
     }
 
     /**

@@ -49,7 +49,7 @@ public class HybridRetriever {
                            Reranker reranker,
                            @org.springframework.beans.factory.annotation.Value("${rag.top-k:5}") int topK,
                            @org.springframework.beans.factory.annotation.Value("${rag.pool-size:20}") int poolSize,
-                           @org.springframework.beans.factory.annotation.Value("${rag.max-context-chars:1500}") int maxContextChars,
+                           @org.springframework.beans.factory.annotation.Value("${rag.max-context-chars:2500}") int maxContextChars,
                            @org.springframework.beans.factory.annotation.Value("${rag.mode:hybrid+rerank}") String modeName) {
         this.vectorRetriever = vectorRetriever;
         this.bm25Index = bm25Index;
@@ -79,10 +79,46 @@ public class HybridRetriever {
         };
     }
 
-    /** 对话链路入口：按 `rag.mode` 配置的模式检索并拼装上下文 */
+    /**
+     * 对话链路入口：按 `rag.mode` 配置的模式检索并拼装上下文。
+     *
+     * <p>2026-11-09：改为委托 {@link #buildPromptContext} —— 这样「生产用的文本」
+     * 和「评测看的块」出自同一段代码，不会再出现「评测按 top-k=5 算、生产只注入 3 条」
+     * 的口径分裂（缺陷 2）。
+     */
     public String retrieveContext(String query) {
-        return toContext(retrieve(query, defaultMode), maxContextChars);
+        return buildPromptContext(query).text();
     }
+
+    /**
+     * 一次检索的完整结果，供生产与评测共用。
+     *
+     * @param text      真正拼进提示词的文本
+     * @param injected  真正拼进去的块（预算内、内容完整）
+     * @param retrieved 检索一共返回了几条（injected 可能因为预算少于它）
+     */
+    public record PromptContext(String text, List<RagRetriever.RetrievedChunk> injected, int retrieved) {}
+
+    /** 按配置的默认模式构建提示词上下文 */
+    public PromptContext buildPromptContext(String query) {
+        return buildPromptContext(query, defaultMode);
+    }
+
+    /**
+     * 构建提示词上下文（可指定模式）。
+     *
+     * <p><b>为什么要有这个入口</b>：评测原先调 {@code retrieve()} 拿 top-k=5 条自己算指标，
+     * 而生产调 {@code retrieveContext()} 只把预算内的 3 条拼进提示词。
+     * 于是 Recall@5=0.907 里有一截是「检索到了但模型看不到」的虚高部分。
+     * 现在两边都走这里，指标算在「模型看到的内容」上，口径不会再漂。
+     */
+    public PromptContext buildPromptContext(String query, Mode mode) {
+        List<RagRetriever.RetrievedChunk> chunks = retrieve(query, mode);
+        List<RagRetriever.RetrievedChunk> injected = new ArrayList<>();
+        String text = toContext(chunks, maxContextChars, injected);
+        return new PromptContext(text, injected, chunks.size());
+    }
+
 
     private static Mode parseMode(String name) {
         if (name == null || name.isBlank()) {
@@ -173,6 +209,21 @@ public class HybridRetriever {
      * <p>现在逐块累加，放不下就停在这一块之前。这样每一条注入的参考资料都是完整的。
      */
     public String toContext(List<RagRetriever.RetrievedChunk> chunks, int maxContextChars) {
+        return toContext(chunks, maxContextChars, new ArrayList<>());
+    }
+
+    /**
+     * 逐块拼装，并把**实际注入的块**收集到 {@code injected}。
+     *
+     * <p>{@code injected} 是评测口径的依据：只有进了提示词的块才算「模型看到了」。
+     * 传 {@code null} 表示不关心（老调用方）。
+     *
+     * <p>2026-11-09（缺陷 1）：裁剪日志从 INFO 提到 WARN，并把「检索 N 条 / 注入 M 条」
+     * 一起打出来。原来只有一句 INFO「自第 4 条起放不下」，压测和线上根本看不见 ——
+     * 配置写 top-k=5、实际注入 3 条这种事，就这么静默了很久。
+     */
+    public String toContext(List<RagRetriever.RetrievedChunk> chunks, int maxContextChars,
+                            List<RagRetriever.RetrievedChunk> injected) {
         if (chunks.isEmpty()) {
             return "";
         }
@@ -188,9 +239,12 @@ public class HybridRetriever {
                     // 这是唯一保留的「超预算」路径，属于配置异常时的兜底。
                     log.warn("上下文预算 {} 字小于最小切片（{} 字），仍注入第一条", maxContextChars, cost);
                     sb.append(block);
+                    if (injected != null) {
+                        injected.add(chunk);
+                    }
                 } else {
-                    log.info("上下文预算 {} 字：自第 {} 条起放不下，本轮注入 {} 条",
-                            maxContextChars, i + 1, i);
+                    log.warn("RAG 上下文预算 {} 字：检索 {} 条，只注入 {} 条（自第 {} 条起放不下）",
+                            maxContextChars, chunks.size(), i, i + 1);
                 }
                 break;
             }
@@ -199,6 +253,9 @@ public class HybridRetriever {
             }
             sb.append(block);
             used += cost;
+            if (injected != null) {
+                injected.add(chunk);
+            }
         }
         return sb.toString();
     }

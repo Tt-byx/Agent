@@ -110,6 +110,23 @@ public class AgentLoop {
     private final int maxContextTokens;
     /** token 估算器（cl100k_base），用于预算计算与裁剪 */
     private final TokenCounter tokenCounter;
+
+    /**
+     * 本次请求所有工具结果的**累计** token 上限（2026-11-09，缺陷 3）。
+     *
+     * <p>为什么需要：{@code maxContextTokens} 只管 system + 历史消息，
+     * 而工具结果是**另一条路**直接 {@code messages.add(ToolExecutionResultMessage...)} 的 ——
+     * 它不进那个预算。
+     *
+     * <p>最坏情况：6 步 × 每步最多 4 个工具 × 每次 1500 字 ≈ 36000 字，
+     * 是「10000 token 预算」的三四倍。就算只调两次知识库（先查景点、再查门票规则），
+     * 也已经 3000 字。真正决定上下文上限的，是
+     * {@code maxSteps × maxToolsPerStep × 单次工具输出}，而这三个数原先没有任何一处联合校验。
+     */
+    private final int maxToolTokens;
+
+    /** 单次工具结果的 token 上限。超过即截断并标注，避免一条就吃掉整个预算。 */
+    private final int maxToolResultTokens;
     /** Wave 5 · 流式路径专用（SSE）；同步路径仍用 chatModel */
     private final StreamingChatModel streamingChatModel;
     /** 2026-10-29（D13）· 摘要异步执行（单线程，保证同一会话的摘要串行、不互相覆盖） */
@@ -126,7 +143,9 @@ public class AgentLoop {
                      @Value("${agent.max-steps:6}") int maxSteps,
                      @Value("${agent.timeout-seconds:120}") long timeoutSeconds,
                      @Value("${agent.max-tools-per-step:4}") int maxToolsPerStep,
-                     @Value("${agent.context.max-tokens:4000}") int maxContextTokens,
+                     @Value("${agent.context.max-tokens:10000}") int maxContextTokens,
+                     @Value("${agent.context.max-tool-tokens:6000}") int maxToolTokens,
+                     @Value("${agent.context.max-tool-result-tokens:3000}") int maxToolResultTokens,
                      TokenCounter tokenCounter,
                      @Value("${agent.system-prompt:prompts/scenic-agent-system.txt}") String systemPromptPath)
             throws IOException {
@@ -147,6 +166,12 @@ public class AgentLoop {
         // 那是正确降级（人设必留），不需要在这里兜。
         this.maxContextTokens = Math.max(256, maxContextTokens);
         this.tokenCounter = tokenCounter;
+        // 工具结果预算：累计上限至少要比单次上限大，否则第一条就被截断没有意义
+        this.maxToolResultTokens = Math.max(100, maxToolResultTokens);
+        this.maxToolTokens = Math.max(this.maxToolResultTokens, maxToolTokens);
+        log.info("上下文预算：{} token（工具结果累计 {} / 单次 {}），最坏总上下文约 {} token",
+                maxContextTokens, this.maxToolTokens, this.maxToolResultTokens,
+                maxContextTokens + this.maxToolTokens);
         // 从 classpath（类路径）中读取一个文本文件，把它的全部内容作为字符串加载到内存，赋值给 baseSystemPrompt 字段
         this.baseSystemPrompt = new ClassPathResource(systemPromptPath)
                 .getContentAsString(StandardCharsets.UTF_8);
@@ -198,6 +223,9 @@ public class AgentLoop {
         int historyBudget = Math.max(0, maxContextTokens - tokenCounter.count(systemText));
         messages.addAll(loadRecentMessages(sessionId, historyBudget));
         messages.add(UserMessage.from(userMessage));
+
+        // 2026-11-09（缺陷 3）：本次请求工具结果的累计占用，用于 capToolResult 的闸门 2
+        int toolTokensUsed = 0;
 
         List<Step> trace = new ArrayList<>();
         long deadline = System.currentTimeMillis() + timeoutSeconds * 1000L;
@@ -289,7 +317,11 @@ public class AgentLoop {
                     metrics.toolFailed(request.name());
                 }
                 trace.add(new Step(step, request.name(), request.arguments(), observation, failed));
-                messages.add(ToolExecutionResultMessage.from(request, observation));
+                // 2026-11-09（缺陷 3）：工具结果也进预算。原先这里直接 add 原文，
+                // 6 步 × 4 工具 × 1500 字能堆到几万字，完全绕过 maxContextTokens。
+                CappedToolResult capped = capToolResult(observation, toolTokensUsed, request.name());
+                toolTokensUsed += capped.tokens();
+                messages.add(ToolExecutionResultMessage.from(request, capped.text()));
             }
         }
 
@@ -392,6 +424,9 @@ public class AgentLoop {
         int historyBudget = Math.max(0, maxContextTokens - tokenCounter.count(systemText));
         messages.addAll(loadRecentMessages(sessionId, historyBudget));
         messages.add(UserMessage.from(question));
+
+        // 与 runWith 同一套工具结果预算（缺了这里，流式就是无底洞）
+        int toolTokensUsed = 0;
 
         List<Step> trace = new ArrayList<>();
         long deadline = System.currentTimeMillis() + timeoutSeconds * 1000L;
@@ -535,7 +570,9 @@ public class AgentLoop {
                     metrics.toolFailed(request.name());
                 }
                 trace.add(new Step(step, request.name(), request.arguments(), observation, failed));
-                messages.add(ToolExecutionResultMessage.from(request, observation));
+                CappedToolResult capped = capToolResult(observation, toolTokensUsed, request.name());
+                toolTokensUsed += capped.tokens();
+                messages.add(ToolExecutionResultMessage.from(request, capped.text()));
             }
             sink.onStepEnd(step, true);
         }
@@ -675,6 +712,69 @@ public class AgentLoop {
             from++;
         }
         return turns.subList(from, turns.size());
+    }
+
+    /** 工具结果被截断时追加的说明，让模型知道内容不完整，而不是当成全文。 */
+    private static final String TRUNCATED_MARK = "\n（工具输出过长，已截断）";
+
+    /** 工具结果预算守卫的返回：最终进消息的文本 + 它实际占的 token。 */
+    private record CappedToolResult(String text, int tokens) {}
+
+    /**
+     * 工具结果的预算守卫（2026-11-09，缺陷 3）。
+     *
+     * <p><b>要解决的问题</b>：{@code maxContextTokens} 只约束 system + 历史消息，
+     * 工具结果是另一条路直接进 {@code ToolExecutionResultMessage} 的，原先完全不受控。
+     * 6 步 × 4 工具 × 每次 1500 字 ≈ 36000 字，比整个对话预算还大几倍。
+     *
+     * <p><b>两道闸门</b>：
+     * <ol>
+     *   <li>单次上限：一条工具结果不能吃掉整个预算（默认 2000 token）</li>
+     *   <li>累计上限：本次请求所有工具结果加起来不超过（默认 5000 token）</li>
+     * </ol>
+     *
+     * <p>选中「截断」而不是「丢弃」，是因为工具结果的前半段通常最有信息量
+     * （知识库切片按相关度排，越靠前越相关）；末尾追加「已截断」标记，
+     * 模型能意识到内容不完整，不会把它当全文引用。
+     *
+     * <p>累计超限时改为返回一句省略说明：此时前面的工具结果已经足够，
+     * 再塞一条长文本只会稀释注意力。
+     *
+     * @param alreadyUsed 本次请求此前所有工具结果已占的 token
+     */
+    private CappedToolResult capToolResult(String observation, int alreadyUsed, String toolName) {
+        if (observation == null || observation.isEmpty()) {
+            return new CappedToolResult("", 0);
+        }
+
+        String text = observation;
+        int cost = tokenCounter.count(observation);
+
+        // 闸门 1：单次上限
+        if (cost > maxToolResultTokens) {
+            text = tokenCounter.truncate(observation, maxToolResultTokens) + TRUNCATED_MARK;
+            cost = tokenCounter.count(text);
+            metrics.degrade("tool_output_trim");
+            log.warn("[TOOL] {} 输出 {} token 超过单次上限 {}，已截断到 {}",
+                    toolName, tokenCounter.count(observation), maxToolResultTokens, cost);
+        }
+
+        // 闸门 2：累计上限
+        int remaining = maxToolTokens - alreadyUsed;
+        if (remaining <= 0) {
+            metrics.degrade("tool_budget_exhausted");
+            log.warn("[TOOL] 本轮工具输出累计已达 {} token，{} 的结果被省略", maxToolTokens, toolName);
+            String omitted = "（本次请求的工具输出总量已达上限，该结果已省略。请基于已有信息直接回答。）";
+            return new CappedToolResult(omitted, tokenCounter.count(omitted));
+        }
+        if (cost > remaining) {
+            text = tokenCounter.truncate(text, remaining) + TRUNCATED_MARK;
+            cost = tokenCounter.count(text);
+            metrics.degrade("tool_output_trim");
+            log.warn("[TOOL] {} 结果触发累计预算，截断到 {} token（剩余 {}）",
+                    toolName, cost, remaining);
+        }
+        return new CappedToolResult(text, cost);
     }
 
     /**

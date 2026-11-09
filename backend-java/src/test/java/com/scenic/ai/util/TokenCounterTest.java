@@ -68,4 +68,33 @@ class TokenCounterTest {
         // 原来的 length() 预算把两者当成一样大，这就是「按字符算不准」的直接证据。
         assertTrue(cn > en, "中文 " + cn + " 应当多于同长度的 ASCII " + en);
     }
+
+    @Test
+    @DisplayName("truncate：未超限时原样返回")
+    void truncateKeepsShortText() {
+        String text = "灵山大佛通高88米";
+        assertEquals(text, counter.truncate(text, 100));
+    }
+
+    @Test
+    @DisplayName("truncate：超限时截断，且结果 token 数不超过上限")
+    void truncateRespectsLimit() {
+        String text = "灵山大佛通高八十八米，用铜七百二十五吨，".repeat(20);
+        int before = counter.count(text);
+        String cut = counter.truncate(text, 20);
+        int after = counter.count(cut);
+
+        assertTrue(after <= 20, "截断后应当 ≤ 20 token，实际 " + after);
+        assertTrue(after < before, "长文本必须真的被截短");
+        // 截断要落在字符边界上，不能出现乱码（decode 按 token 还原，天然安全）
+        assertTrue(cut.startsWith("灵山大佛"), "开头内容应当保留");
+    }
+
+    @Test
+    @DisplayName("truncate：maxTokens ≤ 0 或 null 返回空串")
+    void truncateEdgeCases() {
+        assertEquals("", counter.truncate(null, 10));
+        assertEquals("", counter.truncate("灵山大佛", 0));
+        assertEquals("", counter.truncate("灵山大佛", -5));
+    }
 }

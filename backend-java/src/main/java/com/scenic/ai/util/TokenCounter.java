@@ -61,4 +61,36 @@ public class TokenCounter {
         }
         return encoding.countTokens(text);
     }
+
+    /**
+     * 把文本截到不超过 {@code maxTokens} 个 token（2026-11-09 新增）。
+     *
+     * <p>用于工具输出兜底：工具返回值直接进 {@code ToolExecutionResultMessage}，
+     * 原先完全不受任何预算约束（一次 1500 字，6 步 × 4 工具能堆到几万字）。
+     *
+     * <p>按 token 切而不是按字符切：中文 1 字约 1~1.5 token，按字符切会切不准；
+     * 而且这里必须用 decode 还原，直接 substring 可能落在多字节字符中间。
+     *
+     * <p>代价：截断点可能落在句子中间。对「参考资料」这种结构化文本影响不大，
+     * 且调用方会在末尾追加「已截断」提示，模型能意识到内容不完整。
+     *
+     * @return 截断后的文本；原文不超限时原样返回；{@code maxTokens <= 0} 返回空串
+     */
+    public String truncate(String text, int maxTokens) {
+        if (text == null || text.isEmpty() || maxTokens <= 0) {
+            return "";
+        }
+        // jtokkit 的 encode 返回自定义 IntArrayList（内部是 int[]），
+        // 没有 subList，只能自己把前 N 个 token 挪进一个新容器。
+        com.knuddels.jtokkit.api.IntArrayList tokens = encoding.encode(text);
+        if (tokens.size() <= maxTokens) {
+            return text;
+        }
+        com.knuddels.jtokkit.api.IntArrayList head =
+                new com.knuddels.jtokkit.api.IntArrayList(maxTokens);
+        for (int i = 0; i < maxTokens; i++) {
+            head.add(tokens.get(i));
+        }
+        return encoding.decode(head);
+    }
 }
