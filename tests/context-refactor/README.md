@@ -33,6 +33,12 @@ sleep 28 && curl -s http://localhost:10088/api/system/health
 | `verify_e2e.py core` | 上下文记忆、指代消解（同步+流式）、实体切换、匿名、异常输入 | ~60s |
 | `verify_long.py` | 20 轮对话：token 是否线性累积、第 20 轮能否回溯第 1 轮 | ~120s |
 | `verify_trim.py` | 预算不够时裁剪是否生效（需要压低预算，见下） | ~40s |
+| `verify_cache_drain.py` | 缓存命中的轮次是否也触发 drain + 摘要（两阶段） | ~60s |
+
+`verify_cache_drain.py` 两个阶段：
+1. 同一问题连问 12 次（1 次真调 + 11 次命中），日志应出现「会话摘要已更新」
+2. 换会话：第 1 轮问 A，之后重复问 B 把 A 挤出滑窗，最后回溯「最开始问的是什么」——
+   只看得到摘要。答对 A 才说明摘要真的留住了内容。
 
 ## 裁剪测试要压低预算
 
@@ -77,3 +83,10 @@ sleep 28 && curl -s http://localhost:10088/api/system/health
 「您最喜欢的颜色是蓝色」穿过了检查，被写进全局缓存并返回给了另一个身份的游客
 （隐私泄漏）。修复方式：在 **query 侧**判断第一人称，见
 `SemanticCache#looksIdentityDependent`。
+
+## 长对话验证前必须清缓存
+
+`TRUNCATE semantic_cache;`（pgvector 里）。
+
+不清的话 20 轮里可能有 19 轮是 0.2s 的缓存命中，token 累计划不动，
+回溯还会答成最近重复的那一轮 —— 看起来像「历史丢了」，其实是没测到历史。

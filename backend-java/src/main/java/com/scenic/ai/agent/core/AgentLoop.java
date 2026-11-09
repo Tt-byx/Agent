@@ -203,8 +203,11 @@ public class AgentLoop {
         var cached = semanticCache.lookup(userMessage);
         if (cached.isPresent()) {
             metrics.cacheHit();
-            // D16：命中缓存也要记进滑窗，否则下一轮的指代（"它"）无处可解
-            recordTurn(sessionId, userMessage, cached.get());
+            // D16：命中缓存也要记进滑窗，否则下一轮的指代（"它"）无处可解。
+            // 2026-11-09：改用 rememberTurn —— 缓存命中也必须检查窗口，
+            // 否则热门问题反复命中时，滑窗外的内容既不在 recent() 里、也没进摘要（会彻底消失）。
+            // syncFallback=false：这类请求要的就是快，不能为摘要同步调 LLM。
+            rememberTurn(sessionId, userMessage, cached.get(), false);
             log.info("[CACHE] 命中，跳过 Agent 循环（question={}）", userMessage);
             return new Result(cached.get(), List.of(), 0, true, "CACHE_HIT");
         }
@@ -405,8 +408,9 @@ public class AgentLoop {
         if (cached.isPresent()) {
             metrics.cacheHit();
             String answer = cached.get();
-            // D16：命中缓存同样要记进滑窗（与同步路径一致）
-            recordTurn(sessionId, question, answer);
+            // D16：命中缓存同样要记进滑窗（与同步路径一致）。
+            // 2026-11-09：与同步路径一样改用 rememberTurn，缓存命中也检查窗口。
+            rememberTurn(sessionId, question, answer, false);
             // 缓存命中也以 token 事件下发：前端只维护一条渲染路径（收到 token 就追加），
             // 不必为「缓存命中」单独写分支。内容与 done 完全一致，只是少了逐字延迟。
             sink.onToken(0, answer);
@@ -807,8 +811,26 @@ public class AgentLoop {
         recordTurn(sessionId, question, answer);
     }
 
-    /** 记录本轮对话，并在超出滑窗时把溢出部分摘要化（仅正常收敛路径使用） */
-    private void rememberTurn(String sessionId, String question, String answer) {
+    /**
+     * 记录本轮，并在超出滑窗时把溢出部分摘要化。
+     *
+     * <p>2026-11-09（缺陷修复）：<b>缓存命中路径也要走这里</b>。
+     * 原先缓存命中只调 {@link #recordTurn}（只写 Redis，不检查窗口），
+     * 于是热门问题反复命中时会出现一个隐蔽的空洞：
+     *
+     * <pre>
+     * max-turns=10 → 滑窗只保留最近 20 条
+     * 第 11 轮起，旧消息既不在 recent() 里，也没被 drain 去摘要
+     * （drain 只在 rememberTurn 里触发，而缓存命中走的是 recordTurn）
+     * → 早期对话彻底消失，模型「忘了」用户最开始说了什么
+     * </pre>
+     *
+     * <p>实测复现过：20 轮里 19 轮命中缓存时，第 20 轮回溯第 1 轮
+     * 答成了第 15 轮的内容。
+     *
+     * @param syncFallback 摘要队列满时是否同步执行。见 {@link #submitSummary}。
+     */
+    private void rememberTurn(String sessionId, String question, String answer, boolean syncFallback) {
         if (sessionId == null || sessionId.isBlank()) {
             return;
         }
@@ -819,8 +841,13 @@ public class AgentLoop {
         int window = shortTermMemory.windowSize();
         if (size > window) {
             List<ShortTermMemory.Turn> drained = shortTermMemory.drain(sessionId, size - window);
-            submitSummary(sessionId, drained);
+            submitSummary(sessionId, drained, syncFallback);
         }
+    }
+
+    /** 正常收敛路径：队列满时宁可慢一点，也要把已 drain 的消息摘要掉。 */
+    private void rememberTurn(String sessionId, String question, String answer) {
+        rememberTurn(sessionId, question, answer, true);
     }
 
     /**
@@ -838,15 +865,34 @@ public class AgentLoop {
      * 摘要是它们唯一的去处 —— 宁可这一轮慢一点，也不能丢掉。
      */
     private void submitSummary(String sessionId, List<ShortTermMemory.Turn> drained) {
+        submitSummary(sessionId, drained, true);
+    }
+
+    /**
+     * @param syncFallback 队列满时是否同步执行摘要。
+     *
+     * <p><b>正常收敛 → true</b>：{@code drain} 已经把消息从 Redis 移除了，
+     * 摘要失败就等于永久丢失，宁可那一轮慢一点。
+     *
+     * <p><b>缓存命中 → false</b>：这类请求的卖点就是快（60ms 量级），
+     * 为了一次摘要同步调 LLM 会拖到二三十秒，比丢摘要更糟。
+     * 队列积压到 200 说明系统已经严重过载，此时再同步执行只会雪崩。
+     */
+    private void submitSummary(String sessionId, List<ShortTermMemory.Turn> drained, boolean syncFallback) {
         if (drained == null || drained.isEmpty()) {
             return;
         }
         try {
             summaryExecutor.execute(() -> summarize(sessionId, drained));
         } catch (RejectedExecutionException e) {
-            log.warn("摘要队列已满，降级为同步执行（宁可慢，也不丢已移出滑窗的 {} 条消息）",
-                    drained.size());
-            summarize(sessionId, drained);
+            if (syncFallback) {
+                log.warn("摘要队列已满，降级为同步执行（宁可慢，也不丢已移出滑窗的 {} 条消息）",
+                        drained.size());
+                summarize(sessionId, drained);
+            } else {
+                // 缓存命中路径：牺牲这一次摘要，保住响应速度
+                log.warn("摘要队列已满，缓存命中路径放弃本次摘要（{} 条消息未进摘要）", drained.size());
+            }
         }
     }
 
