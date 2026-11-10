@@ -92,6 +92,16 @@
             <artifactId>resilience4j-spring-boot3</artifactId>
             <version>2.2.0</version>
         </dependency>
+        <!-- 2026-11-10：把熔断器状态暴露成 Micrometer 指标。
+             没有它，Grafana 上完全看不到「哪个候选现在是打开的」——
+             排查时只能翻日志 grep「处于熔断状态」。
+             版本必须与上面的 spring-boot3 对齐，否则 TaggedCircuitBreakerMetrics
+             的 API 签名对不上。 -->
+        <dependency>
+            <groupId>io.github.resilience4j</groupId>
+            <artifactId>resilience4j-micrometer</artifactId>
+            <version>2.2.0</version>
+        </dependency>
 
         <!-- MyBatis-Plus -->
         <dependency>

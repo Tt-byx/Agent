@@ -314,6 +314,47 @@ public class LangChain4jConfig {
         return CircuitBreakerRegistry.of(config);
     }
 
+    /**
+     * 2026-11-10 · 把熔断器状态暴露成 Micrometer 指标。
+     *
+     * <h3>为什么必须显式绑定</h3>
+     * 只加 {@code resilience4j-micrometer} 依赖是不够的。Spring Boot 的自动配置
+     * 只在自己创建 {@code CircuitBreakerRegistry} 时才顺带绑定指标；
+     * 而这里的 registry 是我们 {@link #circuitBreakerRegistry()} 手工 new 的
+     * （因为要定制窗口类型、ignoreExceptions 等），自动配置看到已有 bean 就退让了，
+     * 于是指标一条都不会出现 —— 实测 {@code grep -c resilience4j} 返回 0。
+     *
+     * <h3>为什么要返回成 bean 而不是在 registry 方法里就地绑定</h3>
+     * {@code TaggedCircuitBreakerMetrics} 通过 {@code onEntryAdded} 给每个熔断器注册 Gauge。
+     * 如果这个方法返回的对象没有强引用，会被 GC —— 之后新增的熔断器就再也不会注册指标，
+     * 而且现象很诡异：启动时有指标，跑一段时间后新的候选没有。
+     * 交给 Spring 托管是最省事的强引用。
+     *
+     * <p>暴露的指标（Prometheus 名）：
+     * <ul>
+     *   <li>{@code resilience4j_circuitbreaker_state} —— 0=closed / 1=open / 2=half_open / 3=disabled</li>
+     *   <li>{@code resilience4j_circuitbreaker_failure_rate} —— 当前窗口的失败率</li>
+     *   <li>{@code resilience4j_circuitbreaker_calls_total{kind=...}} —— 成功/失败/忽略/慢调用各多少</li>
+     *   <li>{@code resilience4j_circuitbreaker_buffered_calls} —— 窗口里攒了多少样本</li>
+     * </ul>
+     *
+     * <p>有了 {@code state} 和 {@code buffered_calls}，就能回答两个以前只能翻日志的问题：
+     * 「现在是不是熔断了」「离凑够 minimumNumberOfCalls 还差多少」。
+     */
+    @Bean
+    public io.github.resilience4j.micrometer.tagged.TaggedCircuitBreakerMetrics circuitBreakerMetrics(
+            CircuitBreakerRegistry registry) {
+        // 它实现了 MeterBinder，Spring Boot 的 actuator 会自动对所有 MeterBinder
+        // 调用 bindTo(meterRegistry) —— 这里不用手动绑，返回 bean 就够了。
+        // 返回成 bean 还有一个作用：保证这个对象有强引用。
+        // 它通过 onEntryAdded 给每个熔断器注册 Gauge，被 GC 之后
+        // 「新增的熔断器不再注册指标」，现象是启动时有指标、跑一阵后新的候选没有。
+        var bound = io.github.resilience4j.micrometer.tagged.TaggedCircuitBreakerMetrics
+                .ofCircuitBreakerRegistry(registry);
+        log.info("[ROUTE] 熔断指标已绑定：resilience4j_circuitbreaker_state / failure_rate / calls_total");
+        return bound;
+    }
+
     /*
      * P7 的取舍与 Wave 5 的更新（ADR）：
      *   P7 曾移除 streamingChatModel，选择「整段推送」换取循环可控性 ——
