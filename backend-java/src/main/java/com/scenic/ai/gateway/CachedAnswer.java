@@ -1,0 +1,23 @@
+package com.scenic.ai.gateway;
+
+/**
+ * 缓存里的「一条问答」（2026-11-10）。
+ *
+ * <p>L1（Redis）与 L2（pgvector）存的是同一个结构，只是载体不同：
+ * L1 存 JSON，L2 存 text + metadata。上层 {@code AnswerCacheFacade} 拿到它之后
+ * 要做三件事 —— 实体校验（需要 {@code query}）、年龄统计（需要 {@code cachedAt}）、
+ * 记录命中档位（需要 {@code ttlClass}）—— 所以这三个字段必须一起返回，
+ * 不能只返回 {@code answer} 字符串。
+ *
+ * <p><b>为什么 {@code query} 存原始问题而不是归一化后的</b>：
+ * 实体校验只看词，归一化与否结果一样；但日志和排查接口里要给人看，
+ * 原始问题（含标点）比归一化结果好读。归一化只用于算 key。
+ */
+public record CachedAnswer(String answer, String query, String ttlClass, long cachedAt) {
+
+    /** 兼容历史条目：没有 ttlClass / cachedAt 时按 FACT、按「刚写入」处理 */
+    public static CachedAnswer of(String answer, String query) {
+        return new CachedAnswer(answer, query, CachePolicy.TtlClass.FACT.name(),
+                System.currentTimeMillis());
+    }
+}

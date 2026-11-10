@@ -1,7 +1,7 @@
 package com.scenic.ai.agent.core;
 
 import com.scenic.ai.gateway.AgentMetrics;
-import com.scenic.ai.gateway.SemanticCache;
+import com.scenic.ai.gateway.AnswerCacheFacade;
 import com.scenic.ai.memory.LongTermMemory;
 import com.scenic.ai.memory.ShortTermMemory;
 import com.scenic.ai.util.TokenCounter;
@@ -51,36 +51,6 @@ public class AgentLoop {
     /** 单步记录 */
     public record Step(int step, String toolName, String arguments, String observation, boolean failed) {}
 
-    /**
-     * 可缓存的工具白名单。
-     *
-     * <p><b>为什么要按工具类型区分</b>：
-     * 原规则是「调用过任何工具就不写缓存」，但知识库问答必然调
-     * {@code searchKnowledgeBase} —— 结果**最需要缓存的场景反而缓存不了**。
-     * 压测显示命中路径快 23 倍，那如果只缓存闲聊类，收益就浪费了。
-     *
-     * <p>按工具类型区分后：
-     * <ul>
-     *   <li>查询类（查知识库、推荐路线、查状态）→ 答案相对稳定，可缓存</li>
-     *   <li>实时类（天气、演出时间、票价）→ 答案会变，不缓存</li>
-     * </ul>
-     *
-     * <p>即便判断失误，{@code SemanticCache.store} 里还有
-     * {@code looksRealtime} / {@code looksPersonalized} 两道兜底闸门拦时效性内容。
-     */
-    private static final java.util.Set<String> CACHEABLE_TOOLS = java.util.Set.of(
-            "searchKnowledgeBase", "recommendRoute", "checkSpotStatus");
-
-    /** 本轮用到的工具是否全部可缓存 */
-    private static boolean onlyCacheableTools(List<Step> trace) {
-        return trace.stream().allMatch(s -> CACHEABLE_TOOLS.contains(s.toolName()));
-    }
-
-    /** 本轮用到的工具名，用于日志 */
-    private static String toolNames(List<Step> trace) {
-        return trace.stream().map(Step::toolName).distinct().collect(java.util.stream.Collectors.joining(","));
-    }
-
     /** 一轮 Agent 执行结果 */
     public record Result(String answer, List<Step> steps, int stepCount, boolean converged, String stopReason) {
         public int toolCallCount() {
@@ -95,7 +65,14 @@ public class AgentLoop {
     private final AgentToolbox toolbox;
     private final ShortTermMemory shortTermMemory;
     private final LongTermMemory longTermMemory;
-    private final SemanticCache semanticCache;
+    /**
+     * 2026-11-10：缓存的唯一入口。
+     *
+     * <p>改造前这里注入的是 {@code SemanticCache}，AgentLoop 自己判断
+     * 「有没有用实时工具」「要不要写缓存」。现在那些判定全部收进 facade ——
+     * 这个类只负责提供两个它才知道的事实：**是不是首轮**、**注入了多少条长期偏好**。
+     */
+    private final AnswerCacheFacade answerCache;
     private final AgentMetrics metrics;
     private final String baseSystemPrompt;
     private final int maxSteps;
@@ -137,7 +114,7 @@ public class AgentLoop {
                      AgentToolbox toolbox,
                      ShortTermMemory shortTermMemory,
                      LongTermMemory longTermMemory,
-                     SemanticCache semanticCache,
+                     AnswerCacheFacade answerCache,
                      AgentMetrics metrics,
                      @Qualifier("summaryExecutor") Executor summaryExecutor,
                      @Value("${agent.max-steps:6}") int maxSteps,
@@ -154,7 +131,7 @@ public class AgentLoop {
         this.toolbox = toolbox;
         this.shortTermMemory = shortTermMemory;
         this.longTermMemory = longTermMemory;
-        this.semanticCache = semanticCache;
+        this.answerCache = answerCache;
         this.metrics = metrics;
         this.summaryExecutor = summaryExecutor;
         this.maxSteps = Math.max(maxSteps, 1);
@@ -199,10 +176,24 @@ public class AgentLoop {
                           AgentToolbox agentToolbox, String systemPrompt) {
         metrics.runStarted();
 
+        // ===== 组装 system 文本 =====
+        // 2026-11-09：近期对话不再拼进 system 文本，而是还原成真实的
+        // UserMessage / AiMessage 按顺序排进消息数组。模型不必再从「游客: …」这种
+        // 文字前缀里推断谁说的，轮次结构由消息本身的 role 表达。
+        //
+        // 2026-11-10：这一步**前移到缓存查询之前**。原因是缓存的条件 B 需要
+        // 「本轮注入了多少条长期偏好」—— 一旦 system 里带了「这位游客带孩子」，
+        // 答案就不再是公共知识。代价是缓存命中时多算一次 recall（约几十毫秒），
+        // 相比命中省下的整轮 Agent（2~4 秒）可以接受。
+        boolean firstTurn = shortTermMemory.size(sessionId) == 0;
+        SystemPrompt assembled = buildSystemMessage(systemPrompt, sessionId, memoryKey, userMessage);
+        String systemText = assembled.text();
+
         // ===== P8：语义缓存命中则直接返回，跳过整条链路 =====
-        var cached = semanticCache.lookup(userMessage);
+        AnswerCacheFacade.CacheContext cacheCtx = new AnswerCacheFacade.CacheContext(
+                userMessage, sessionId, firstTurn, assembled.preferenceCount());
+        var cached = answerCache.lookup(cacheCtx);
         if (cached.isPresent()) {
-            metrics.cacheHit();
             // D16：命中缓存也要记进滑窗，否则下一轮的指代（"它"）无处可解。
             // 2026-11-09：改用 rememberTurn —— 缓存命中也必须检查窗口，
             // 否则热门问题反复命中时，滑窗外的内容既不在 recent() 里、也没进摘要（会彻底消失）。
@@ -211,13 +202,7 @@ public class AgentLoop {
             log.info("[CACHE] 命中，跳过 Agent 循环（question={}）", userMessage);
             return new Result(cached.get(), List.of(), 0, true, "CACHE_HIT");
         }
-        metrics.cacheMiss();
 
-        // ===== 组装上下文：system 文本 → 历史结构化消息 → 本轮问题 =====
-        // 2026-11-09：近期对话不再拼进 system 文本，而是还原成真实的
-        // UserMessage / AiMessage 按顺序排进消息数组。模型不必再从「游客: …」这种
-        // 文字前缀里推断谁说的，轮次结构由消息本身的 role 表达。
-        String systemText = buildSystemMessage(systemPrompt, sessionId, memoryKey, userMessage);
         List<ChatMessage> messages = new ArrayList<>();
         messages.add(SystemMessage.from(systemText));
         // 剩余预算归零而不是留负数：system 本身超预算时（配置填得很小），
@@ -272,17 +257,10 @@ public class AgentLoop {
                 }
                 metrics.runConverged();
                 rememberTurn(sessionId, userMessage, answer);
-                // D03：本轮用过工具的，答案里很可能含**时效性数据**（天气 / 演出场次 / 拥挤度），
-                // 写进 24 小时 TTL 的语义缓存，就等于把昨天下午的天气发给下一位游客。
-                // 缓存只留给「纯知识类」回答（模型直接依据系统提示词与人设作答，无工具参与）。
-                // 2026-11-04：按工具类型决定是否缓存，而不是一刀切不写。
-                // 只调了知识库类工具 → 答案稳定，可缓存；混了实时类工具 → 不缓存。
-                if (trace.isEmpty() || onlyCacheableTools(trace)) {
-                    semanticCache.store(userMessage, answer);
-                } else {
-                    log.info("[CACHE] 本轮调用了实时类工具（{}），跳过缓存写入",
-                            toolNames(trace));
-                }
+                // 2026-11-10：写入判定全部收进 facade（条件 A/B/C + 答案侧兜底 + TTL 分类）。
+                // 这里只负责把「本轮用了哪些工具」这个只有它知道的事实传进去。
+                answerCache.store(cacheCtx, answer,
+                        trace.stream().map(Step::toolName).distinct().toList());
                 log.info("Agent 收敛：共 {} 步、{} 次工具调用", step, trace.size());
                 return new Result(answer, trace, step, true, "CONVERGED");
             }
@@ -406,10 +384,16 @@ public class AgentLoop {
     public Result runStreaming(String sessionId, String memoryKey, String question, StreamSink sink) {
         metrics.runStarted();
 
-        // 1. 语义缓存命中：流式路径同样受益（直接给完整答案，不再调模型）
-        java.util.Optional<String> cached = semanticCache.lookup(question);
+        // 1. 组装 system 文本（缓存条件 B 需要 preferenceCount，理由见 runWith）
+        boolean firstTurn = shortTermMemory.size(sessionId) == 0;
+        SystemPrompt assembled = buildSystemMessage(baseSystemPrompt, sessionId, memoryKey, question);
+        String systemText = assembled.text();
+
+        // 2. 缓存命中：流式路径同样受益（直接给完整答案，不再调模型）
+        AnswerCacheFacade.CacheContext cacheCtx = new AnswerCacheFacade.CacheContext(
+                question, sessionId, firstTurn, assembled.preferenceCount());
+        java.util.Optional<String> cached = answerCache.lookup(cacheCtx);
         if (cached.isPresent()) {
-            metrics.cacheHit();
             String answer = cached.get();
             // D16：命中缓存同样要记进滑窗（与同步路径一致）。
             // 2026-11-09：与同步路径一样改用 rememberTurn，缓存命中也检查窗口。
@@ -420,11 +404,9 @@ public class AgentLoop {
             sink.onDone(answer);
             return new Result(answer, List.of(), 0, true, "CACHE_HIT");
         }
-        metrics.cacheMiss();
 
         // 与同步路径同一套三段式（见 runWith）：改了这里必须同步改那里，
         // 否则流式与非流式看到的历史结构不一致，同一个问题两条路径答得不一样。
-        String systemText = buildSystemMessage(baseSystemPrompt, sessionId, memoryKey, question);
         List<ChatMessage> messages = new ArrayList<>();
         messages.add(SystemMessage.from(systemText));
         // 与 runWith 同样的归零处理（剩余预算可能为负）
@@ -525,13 +507,9 @@ public class AgentLoop {
                 }
                 metrics.runConverged();
                 rememberTurn(sessionId, question, answer);
-                // D03：同同步路径 —— 用过工具就不写缓存（时效性答案不能跨请求复用）
-                if (trace.isEmpty() || onlyCacheableTools(trace)) {
-                    semanticCache.store(question, answer);
-                } else {
-                    log.info("[STREAM][CACHE] 本轮调用了实时类工具（{}），跳过缓存写入",
-                            toolNames(trace));
-                }
+                // 同同步路径：判定全部收进 facade，这里只传本轮用到的工具名
+                answerCache.store(cacheCtx, answer,
+                        trace.stream().map(Step::toolName).distinct().toList());
                 sink.onStepEnd(step, false);
                 sink.onDone(answer);
                 log.info("[STREAM] Agent 收敛：共 {} 步、{} 次工具调用", step, trace.size());
@@ -613,7 +591,7 @@ public class AgentLoop {
      * （不能用 memoryKey —— 登录用户的 memoryKey 是 {@code user:{id}}，永远不等于会话 ID，
      * 那样短期记忆会形同虚设）。
      */
-    private String buildSystemMessage(String basePrompt, String sessionId, String memoryKey, String query) {
+    private SystemPrompt buildSystemMessage(String basePrompt, String sessionId, String memoryKey, String query) {
         StringBuilder sb = new StringBuilder(basePrompt);
 
         // 1) 长期偏好（跨会话共享，按 memoryKey）
@@ -632,8 +610,19 @@ public class AgentLoop {
             sb.append("\n\n【本会话此前内容的摘要】\n").append(summary).append('\n');
         }
 
-        return sb.toString();
+        // 2026-11-10：把「注入了多少条偏好」一起返回。
+        // 缓存的条件 B 需要它 —— 一旦 system 里带了「这位游客带孩子」，
+        // 答案就不再是公共知识，缓存下来会发给下一个人。
+        return new SystemPrompt(sb.toString(), preferences.size());
     }
+
+    /**
+     * 组装结果。
+     *
+     * @param text            system 文本（人设 + 长期偏好 + 摘要）
+     * @param preferenceCount 本轮注入的长期偏好条数，供缓存的条件 B 使用
+     */
+    private record SystemPrompt(String text, int preferenceCount) {}
 
     /**
      * 读取近期对话并映射成**结构化消息**（2026-11-09 新增）。

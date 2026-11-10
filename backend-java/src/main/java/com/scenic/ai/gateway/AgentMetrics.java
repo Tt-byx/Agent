@@ -279,6 +279,48 @@ public class AgentMetrics {
         cacheMisses.increment();
     }
 
+    // ─────────────────── 缓存分层（2026-11-10 重构新增） ───────────────────
+
+    /**
+     * 分层命中与耗时。回答「L1 挡住了多少、L2 又命中多少、各自多快」。
+     *
+     * <p>没有这个指标时，只能看到「总命中率」，无法判断改造是否真的生效 ——
+     * L1 命中率上不去，说明归一化或 key 设计有问题；L2 命中率高但 L1 低，
+     * 说明用户问法比预想的更分散。
+     */
+    public void cacheLayer(String layer, String result, long durationMs) {
+        registry.counter("scenic.cache.layer", "layer", safeTag(layer), "result", result).increment();
+        registry.timer("scenic.cache.hit.duration", "layer", safeTag(layer))
+                .record(durationMs, java.util.concurrent.TimeUnit.MILLISECONDS);
+    }
+
+    /**
+     * 实体校验结果。{@code reason} 是拒绝的那个维度（entity / topic / number / people）。
+     *
+     * <p>这个指标是「词典够不够用」的唯一信号：
+     * 如果 {@code reason=entity} 的拒绝量异常高，说明景点词典漏词；
+     * 如果几乎没有 reject，反而说明校验没在起作用（或者候选本来就少）。
+     */
+    public void cacheVerify(String result, String reason) {
+        registry.counter("scenic.cache.verify",
+                "result", safeTag(result), "reason", safeTag(reason)).increment();
+    }
+
+    /** 命中条目有多旧。TTL 分档是否合理，看这个分布就知道 */
+    public void cacheEntryAge(long ageMillis) {
+        registry.summary("scenic.cache.entry.age", "unit", "ms").record(ageMillis);
+    }
+
+    /** 写入档位分布：FACT / PRICE / ROUTE 各占多少，用来判断 TTL 策略是否符合预期 */
+    public void cacheWrite(String ttlClass) {
+        registry.counter("scenic.cache.write", "ttl_class", safeTag(ttlClass)).increment();
+    }
+
+    /** SHADOW 模式命中（不返回结果，只统计「如果返回会命中几次」） */
+    public void cacheShadowHit(String layer) {
+        registry.counter("scenic.cache.shadow.hits", "layer", safeTag(layer)).increment();
+    }
+
     public void memoryWritten() {
         memoryWrites.increment();
     }

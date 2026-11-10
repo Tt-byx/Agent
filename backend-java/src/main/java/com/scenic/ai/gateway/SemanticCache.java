@@ -19,34 +19,46 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import static dev.langchain4j.store.embedding.filter.MetadataFilterBuilder.metadataKey;
 
 /**
- * 语义缓存。
+ * 语义缓存 · <b>L2 层</b>（2026-11-10 重构）。
  *
- * 原理：把「问题向量 -> 已生成的答案」存进 pgvector；新问题来了先算向量，
- * 若与缓存中的某个问题相似度 ≥ 阈值，就直接返回那份答案，**跳过整条 Agent 链路**
- * （不检索、不调工具、不调模型）。阈值取 0.92（很高）：宁可少命中，
- * 也不能把「灵山大佛多高」错命中成「灵山梵宫多高」。
+ * <h3>职责收缩</h3>
+ * 改造前它一个人干了五件事：归一化判定、指代判断、身份判断、向量检索、TTL 与淘汰。
+ * 现在只保留**向量检索 + 阈值**这一件，其余上移或下沉：
  *
- * Wave 4 补上三块治理能力（原实现只有「读写 + 阈值」）：
+ * <pre>
+ * query 归一化 / 精确匹配   → CacheNormalizer + ExactAnswerCache（L1）
+ * 条件 A/B/C 的结构判定      → AnswerCacheFacade
+ * 实体一致性                → EntityVerifier
+ * TTL 分类与抖动             → CachePolicy（本类只负责「按 ttl_class 判断是否过期」）
+ * </pre>
  *
- *   1. **TTL**：写入时在 metadata 记 `cached_at`，命中后校验有效期。
- *      没有该字段的历史条目按**已过期**处理（首轮会自然淘汰，等价于一次冷启动）。
- *      没有用向量库 filter 实现，是因为 jsonb 里数值与字符串比较存在类型歧义，
- *      取回后在应用层校验更可控（`maxResults=3` 以跳过已过期的最近条目）。
+ * <p><b>为什么必须拆</b>：原实现里「指代判断」在 {@code lookup} 和 {@code store}
+ * 各写了一遍，两份代码靠人工同步。改造过程中已经出现过一次分叉
+ * （端到端验证发现 store 漏了一条判断，导致错误话术被写进缓存）。
+ * <b>每个判断只能有一处实现</b>，这是拆分的唯一理由。
  *
- *   2. **容量上限**：写入后若条目数超过 `max-entries`，按 `cached_at` 升序淘汰最旧的，
- *      避免缓存表无限增长（近似 LRU）。
+ * <h3>新增两个维度</h3>
+ * <ul>
+ *   <li>{@code scope}：现在固定 {@code public}。写进 metadata 是为了将来加用户级缓存时
+ *       不必回头清洗数据 —— filter 里已经带上它，加维度只需改 filter 的取值。</li>
+ *   <li>{@code index_version}：知识库版本。读取时要求等于当前版本，
+ *       于是「文档一更新，旧答案全部失效」变成一次整数自增（见 {@link RagIndexVersion}）。</li>
+ * </ul>
  *
- *   3. **B4 决策（跨用户共享的安全阀）**：缓存表没有用户维度、答案是跨用户共享的。
- *      **决策：保留共享** —— 景区知识类答案与提问者无关，共享带来的是纯收益；
- *      但增加安全阀：**疑似包含个性化内容的答案不写入缓存**，
- *      避免「A 的个人化回答被 B 命中」。这是「收益保留 + 风险封堵」的折中，
- *      而不是简单地把 visitorId 加进缓存键（那样命中率会塌掉，得不偿失）。
+ * <p><b>fail-open</b>：任何异常都降级为「未命中」。唯一冒泡的是
+ * {@link RedisShortCircuitException} —— 它代表 Redis 已被判定为不可用，
+ * 继续等只会拖慢请求。
  */
 @Component
 @Slf4j
 public class SemanticCache {
+
+    // ─────────────────────────── 兜底闸门 ───────────────────────────
 
     /** 疑似个性化内容的标记（命中任一即不缓存） */
     private static final List<String> PERSONAL_MARKERS = List.of(
@@ -63,35 +75,50 @@ public class SemanticCache {
      *
      * <p>这是「用过工具就不缓存」（{@code AgentLoop} 侧的主闸门）之外的**兜底**：
      * 模型有时会不打工具、直接凭上下文或记忆作答（"今天应该挺热的"），
-     * 这种回答同样不可跨请求复用。宁可少缓存一条，也不能把过期信息发给下一位游客 ——
-     * 缓存未命中的代价是多一次模型调用，缓存污染的代价是用户拿到错误答案。
-     *
-     * <p>代价说明：像「今天开放吗」这类本身稳定的问题也会被判为时效性而不缓存。
-     * 这是**有意的**保守：正确性优先于命中率。
+     * 这种回答同样不可跨请求复用。
      */
     private static final List<String> REALTIME_MARKERS = List.of(
             "今天", "今日", "现在", "当前", "此刻", "目前", "实时",
             "刚才", "下一场", "本场", "还有约", "还剩");
 
+    // ─────────────────────────── metadata 键 ───────────────────────────
+
     private static final String TABLE = "semantic_cache";
-    private static final String TIMESTAMP_KEY = "cached_at";
+    private static final String KEY_TIMESTAMP = "cached_at";
+    private static final String KEY_QUERY = "query";
+    private static final String KEY_SCOPE = "scope";
+    private static final String KEY_INDEX_VERSION = "index_version";
+    private static final String KEY_TTL_CLASS = "ttl_class";
+    private static final String KEY_EMBEDDING_MODEL = "embedding_model";
+
+    /** 唯一的 scope 取值。将来做用户级缓存时，这里变成 {@code "user:" + visitorId} */
+    private static final String SCOPE_PUBLIC = "public";
+
+    // ─────────────────────────── 依赖与配置 ───────────────────────────
 
     private final EmbeddingStore<TextSegment> store;
     private final EmbeddingModel embeddingModel;
     private final VectorStoreAdmin vectorStoreAdmin;
     private final AgentMetrics metrics;
+    private final CachePolicy cachePolicy;
+
     private final boolean enabled;
     private final double minScore;
-    private final long ttlMillis;
+    private final int maxResults;
     private final int maxEntries;
+    private final int evictCheckEvery;
+    private final String embeddingModelTag;
+
+    /** 采样淘汰的计数器：每写 N 次才检查一次容量，避免每次写入都 count(*) */
+    private final AtomicInteger writeCounter = new AtomicInteger();
 
     /**
-     * 2026-11-04 · query 向量的本地缓存。
+     * query 向量的本地缓存。
      *
      * <p><b>为什么需要</b>：语义缓存的查询流程是
      * query 文本 → 调 embedding API（算向量）→ pgvector 检索相似度。
      * 压测发现「缓存命中」仍要 264ms，其中 100~200ms 是这次 embedding 调用。
-     * 更浪费的是：同一个 query 在 lookup() 和 store() 里会被**算两次**。
+     * 更浪费的是：同一个 query 在 lookup 和 store 里会被**算两次**。
      *
      * <p><b>为什么可以缓存</b>：同一个文本的向量是确定的，不会变。
      * 与「答案缓存」不同（答案可能过期），向量本身没有时效性。
@@ -109,6 +136,8 @@ public class SemanticCache {
     /** 向量缓存上限。约 8MB，够覆盖日常问题的多样性。 */
     private static final int MAX_EMBEDDING_CACHE = 2000;
 
+    // ─────────────────────────── 保留的静态判定 ───────────────────────────
+
     /**
      * 指代词表 —— 出现即判定「这条 query 依赖上下文，不能跨会话复用」。
      *
@@ -123,69 +152,43 @@ public class SemanticCache {
      * <p>向量相似度会是 1.000（字面完全相同），必然命中，而答案对象错了 ——
      * 这类错误最危险的地方在于「看起来合理」，用户无法察觉。
      *
-     * <p><b>为什么不做统计</b>：这里只在入口判一次，代价是几次字符串查找。
-     * 真正的成本在「误判」——误判只会少一次缓存命中，不会给出错误答案，方向是安全的。
-     *
      * <p><b>为什么不收「其」「该」「此」</b>：「其实」「尤其」「大概」「因此」「其他」
-     * 这些常见词会带来大量误判。宁可漏判（少跳过几条），也不要错判（把正常首轮问题也跳过）。
-     * 「他」保留：「其他景点」虽然误判，但它确实依赖上下文（其他 = 除了刚才说的），
-     * 误判方向正好是对的。
+     * 这些常见词会带来大量误判。宁可漏判，也不要错判。
      */
-    private static final java.util.List<String> ANAPHORS = java.util.List.of(
+    static final List<String> ANAPHORS = List.of(
             "它", "他", "她",
             "这个", "那个", "这些", "那些",
             "这里", "那里", "这儿", "那儿",
-            "上述", "刚才", "前面说", "刚说"
-    );
+            "上述", "刚才", "前面说", "刚说");
 
     /**
      * 实体 / 主题提示词 —— 用于判断「过短的 query 是不是省略式追问」。
      *
      * <p>「多少钱」（3 字）不含任何提示词 → 视为省略式追问，跳过缓存；
      * 「开放时间」（4 字）含「开放」 → 自包含，正常缓存。
+     *
+     * <p><b>2026-11-10 补充</b>：「怎么玩」「行程」「安排」这些也没加进来，
+     * 导致「半天怎么玩」（5 字）被当成省略式追问 —— 可它是完整的问题。
+     * 短问题不等于省略问题，词典漏一个词就会白丢一批缓存。
+     * 这里按 {@code CachePolicy} 的主题分组补齐，两处用的是同一套语义。
      */
-    private static final java.util.List<String> TOPIC_HINTS = java.util.List.of(
+    static final List<String> TOPIC_HINTS = List.of(
             "灵山", "大佛", "梵宫", "九龙", "祥符", "五智", "阿育", "菩提", "胜境",
-            "门票", "票价", "价格", "路线", "开放", "时间", "天气", "演出", "表演",
-            "停车", "交通", "斋饭", "住宿", "洗手间", "导览", "年卡", "优惠"
-    );
+            "门票", "票价", "价格", "路线", "行程", "怎么玩", "安排", "推荐", "攻略",
+            "开放", "时间", "天气", "演出", "表演",
+            "停车", "交通", "斋饭", "住宿", "洗手间", "导览", "年卡", "优惠");
 
     /** 过短阈值：中文按字符数，6 字以下且无主题词，大概率是「那门票呢」这类省略 */
     private static final int SHORT_QUERY_CHARS = 6;
 
-    /**
-     * 第一人称标记（2026-11-09 新增）。
-     *
-     * <p><b>为什么加在 query 侧而不是答案侧</b>：原来的 {@link #PERSONAL_MARKERS} 检查**答案**
-     * 里有没有「你的偏好」「你之前」这类固定说法。但个性化的表达是无穷的 ——
-     * 端到端验证时出现了这样一条：
-     *
-     * <pre>
-     * 问：我最喜欢什么颜色？
-     * 答：您最喜欢的颜色是蓝色，这个我记着呢。
-     * </pre>
-     *
-     * <p>这条答案不含任何 PERSONAL_MARKERS，于是被写进**全局共享**的语义缓存；
-     * 随后另一个身份、另一个会话的游客问同一句话，向量相似度 1.000 直接命中，
-     * 拿到了别人的偏好 —— 既是错答，也是隐私泄漏。
-     *
-     * <p>判断依据放到 query 侧就简单可靠了：**问句里有第一人称，答案就必然依赖提问者身份**。
-     * 「门票多少钱」不含第一人称，照常缓存；「我最喜欢什么颜色」「我叫什么」直接跳过。
-     *
-     * <p><b>代价</b>：像「我想去灵山玩两天」这种其实通用的问法也会被跳过，损失一些命中率。
-     * 这是有意的取舍 —— 缓存未命中的代价是多一次模型调用，
-     * 缓存污染的代价是**把甲的信息发给乙**。方向必须偏保守。
-     */
-    private static final List<String> FIRST_PERSON_MARKERS = List.of(
-            "我", "咱", "俺", "本人"
-    );
+    /** 第一人称标记 */
+    static final List<String> FIRST_PERSON_MARKERS = List.of("我", "咱", "俺", "本人");
 
     /**
      * 判断 query 是否「依赖上下文」——含指代词，或是过短的省略式追问。
      *
      * <p>这类 query 的答案绑定当前会话的上下文，**不能作为跨会话共享的缓存键**。
-     * 命中判定和写入判定都用它：查的时候跳过 = 穿透到真实链路（拿正确答案），
-     * 写的时候跳过 = 不污染共享缓存。
+     * 改造后由 {@code AnswerCacheFacade} 在入口调用，本类不再重复判断。
      */
     static boolean looksContextDependent(String query) {
         if (query == null) {
@@ -214,9 +217,8 @@ public class SemanticCache {
     /**
      * 判断 query 是否「依赖提问者身份」——含第一人称的，答案只对这个人成立。
      *
-     * <p>与 {@link #looksContextDependent} 的区别：那个防的是「指向哪个实体」（它/那个），
-     * 这个防的是「属于谁的信息」（我/咱）。两者都会让缓存键失去唯一性，但泄露的东西不同：
-     * 前者给出错误对象，后者给出**别人的私有信息**。
+     * <p>与 {@link #looksContextDependent} 的区别：那个防的是「指向哪个实体」，
+     * 这个防的是「属于谁的信息」。
      */
     static boolean looksIdentityDependent(String query) {
         if (query == null) {
@@ -234,125 +236,148 @@ public class SemanticCache {
         return false;
     }
 
+    // ─────────────────────────── 构造 ───────────────────────────
+
     public SemanticCache(@Lazy @Qualifier("semanticCacheStore") EmbeddingStore<TextSegment> store,
                          EmbeddingModel embeddingModel,
                          VectorStoreAdmin vectorStoreAdmin,
                          AgentMetrics metrics,
+                         CachePolicy cachePolicy,
                          @Value("${cache.semantic.enabled:true}") boolean enabled,
-                         @Value("${cache.semantic.min-score:0.92}") double minScore,
-                         @Value("${cache.semantic.ttl-hours:24}") long ttlHours,
-                         @Value("${cache.semantic.max-entries:5000}") int maxEntries) {
+                         @Value("${cache.semantic.min-score:0.95}") double minScore,
+                         @Value("${cache.semantic.max-results:5}") int maxResults,
+                         @Value("${cache.semantic.max-entries:5000}") int maxEntries,
+                         @Value("${cache.semantic.evict-check-every:50}") int evictCheckEvery,
+                         @Value("${embedding.model-name:unknown}") String embeddingModelName,
+                         @Value("${embedding.dimension:1024}") int embeddingDimension) {
         this.store = store;
         this.embeddingModel = embeddingModel;
         this.vectorStoreAdmin = vectorStoreAdmin;
         this.metrics = metrics;
+        this.cachePolicy = cachePolicy;
         this.enabled = enabled;
         this.minScore = minScore;
-        this.ttlMillis = Math.max(1, ttlHours) * 3600_000L;
+        this.maxResults = Math.max(1, maxResults);
         this.maxEntries = Math.max(1, maxEntries);
-        log.info("语义缓存就绪：enabled={}, minScore={}, TTL={}h, 容量上限={} 条",
-                enabled, minScore, ttlHours, this.maxEntries);
+        this.evictCheckEvery = Math.max(0, evictCheckEvery);
+        this.embeddingModelTag = embeddingModelName + "@" + embeddingDimension;
+        log.info("L2 语义缓存就绪：enabled={}, minScore={}, maxResults={}, 容量上限={} 条，"
+                        + "每 {} 次写入检查一次容量，向量模型={}",
+                enabled, minScore, this.maxResults, this.maxEntries,
+                this.evictCheckEvery, this.embeddingModelTag);
+    }
+
+    // ─────────────────────────── 读 ───────────────────────────
+
+    /**
+     * 语义检索。返回的候选**可能不止一条**（见 {@link #search}），
+     * 但这里只返回「按分数降序、第一条通过 TTL 校验」的完整记录 ——
+     * 实体校验由上层按候选逐条做，所以另有一个返回列表的方法。
+     *
+     * @param indexVersion 当前知识库版本，只返回该版本写入的条目
+     */
+    public Optional<CachedAnswer> lookup(String query, int indexVersion) {
+        List<CachedAnswer> list = candidates(query, indexVersion);
+        return list.isEmpty() ? Optional.empty() : Optional.of(list.get(0));
     }
 
     /**
-     * 算向量，带本地缓存。
+     * 取回所有候选（已过滤 TTL），按相似度降序。
      *
-     * <p>比直接调 {@code embeddingModel.embed(query)} 多一层内存缓存。
-     * 同一个 query 高频出现时（比如热门问题），能省掉 100~200ms 的网络往返。
+     * <p><b>为什么返回列表而不是一条</b>：实体校验可能拒掉第一条
+     * （「灵山大佛多高」被「灵山梵宫多高」抢到最高分），
+     * 这时候应该继续看第二条，而不是直接放弃。
+     * 只返回一条的话，一次误排序就等于一次 miss。
+     *
+     * <p>取 {@code maxResults=5} 而不是 3：有了实体校验，多取几个候选不会增加风险，
+     * 反而提高「跳过不合格候选后仍能命中」的概率。
      */
+    public List<CachedAnswer> candidates(String query, int indexVersion) {
+        if (!enabled || query == null || query.isBlank()) {
+            return List.of();
+        }
+        try {
+            EmbeddingSearchRequest.EmbeddingSearchRequestBuilder builder =
+                    EmbeddingSearchRequest.builder()
+                            .queryEmbedding(embedCached(query))
+                            .maxResults(maxResults)
+                            .minScore(minScore);
+
+            if (indexVersion > 0) {
+                builder.filter(metadataKey(KEY_SCOPE).isEqualTo(SCOPE_PUBLIC)
+                        .and(metadataKey(KEY_INDEX_VERSION)
+                                .isEqualTo(String.valueOf(indexVersion))));
+            }
+
+            List<EmbeddingMatch<TextSegment>> matches = store.search(builder.build()).matches();
+            List<CachedAnswer> result = new java.util.ArrayList<>(matches.size());
+            for (EmbeddingMatch<TextSegment> match : matches) {
+                Metadata metadata = match.embedded().metadata();
+                if (isExpired(metadata)) {
+                    log.debug("[CACHE] 候选已超过 TTL，跳过（score={}）", fmt(match.score()));
+                    continue;
+                }
+                result.add(new CachedAnswer(
+                        match.embedded().text(),
+                        metadata.getString(KEY_QUERY),
+                        metadata.getString(KEY_TTL_CLASS),
+                        parseTimestamp(metadata)));
+            }
+            return result;
+        } catch (Exception e) {
+            RedisShortCircuitException.rethrowIf(e);   // 短路必须冒泡，不能被降级逻辑吞掉
+            log.warn("语义缓存查询失败（降级为未命中）: {}", e.getMessage());
+            return List.of();
+        }
+    }
+
+    /** 算向量，带本地缓存。同一 query 高频出现时能省掉 100~200ms 的网络往返。 */
     private dev.langchain4j.data.embedding.Embedding embedCached(String query) {
         return queryEmbeddingCache.computeIfAbsent(query,
                 q -> embeddingModel.embed(q).content());
     }
 
-    /** 命中则返回缓存的答案（已校验 TTL 与阈值） */
-    public Optional<String> lookup(String query) {
-        if (!enabled || query == null || query.isBlank()) {
-            return Optional.empty();
-        }
-        // 2026-11-08：指代型追问不做缓存查询。
-        // 「它用了多少铜」在不同会话指向不同实体，命中别人写的答案 = 静默的错误答案。
-        // 跳过 = 穿透到真实链路，拿的是正确答案，代价只是这一轮不省时间。
-        if (looksContextDependent(query)) {
-            log.debug("[CACHE] query 依赖上下文，跳过缓存查询：{}", abbreviate(query));
-            return Optional.empty();
-        }
-        // 2026-11-09（端到端验证发现）：第一人称问题不做缓存查询。
-        // 「我最喜欢什么颜色」的答案只对提问者成立，命中别人写的答案 = 隐私泄漏 + 错答。
-        // 实测这一条穿过了原有的 looksPersonalized 答案侧检查（它只认「你的偏好」这类固定说法）。
-        if (looksIdentityDependent(query)) {
-            log.debug("[CACHE] query 含第一人称，答案可能因人而异，跳过缓存查询：{}", abbreviate(query));
-            return Optional.empty();
-        }
-        try {
-            List<EmbeddingMatch<TextSegment>> matches = store.search(
-                    EmbeddingSearchRequest.builder()
-                            .queryEmbedding(embedCached(query))
-                            .maxResults(3)          // 取 3 条：最近的一条可能已过期，跳过它再取
-                            .minScore(minScore)
-                            .build()
-            ).matches();
-
-            for (EmbeddingMatch<TextSegment> match : matches) {
-                if (isExpired(match.embedded().metadata())) {
-                    log.debug("[CACHE] 命中但已超过 TTL，跳过该条");
-                    continue;
-                }
-                String answer = match.embedded().text();
-                log.info("[CACHE] 命中（score={}）：{}",
-                        String.format("%.3f", match.score()), query);
-                return Optional.ofNullable(answer);
-            }
-            return Optional.empty();
-        } catch (Exception e) {
-            RedisShortCircuitException.rethrowIf(e);   // 短路必须冒泡，不能被降级逻辑吞掉
-            log.warn("语义缓存查询失败（降级为未命中）: {}", e.getMessage());
-            return Optional.empty();
-        }
-    }
+    // ─────────────────────────── 写 ───────────────────────────
 
     /**
-     * 写入缓存。注意：**向量化的是问题**（它是检索的键），答案作为文本载荷返回。
+     * 写入 L2。
      *
-     * 两道闸门：① 个性化答案不缓存（B4 安全阀）；② 写入后做容量淘汰。
+     * @param ttlClass     TTL 档位（写入 metadata，读取时按它算过期）
+     * @param indexVersion 当前知识库版本（写入 metadata，读取时按它过滤）
+     * @param ttlSeconds   生效 TTL，由 {@link CachePolicy} 统一算好 ——
+     *                     本类不自己算，避免 L1/L2 各算一遍产生分叉
      */
-    public void store(String query, String answer) {
+    public void store(String query, String answer, String ttlClass,
+                      int indexVersion, long ttlSeconds) {
         if (!enabled || query == null || query.isBlank()
                 || answer == null || answer.isBlank()) {
             return;
         }
-        // 2026-11-08：指代型追问不写缓存。
-        // 写进去就是给下一个问「它用了多少铜」的人埋雷 —— 他会拿到本轮对象的答案。
-        if (looksContextDependent(query)) {
-            log.info("[CACHE] query 依赖上下文（含指代/过短），跳过缓存写入：{}", abbreviate(query));
-            return;
-        }
-        // 2026-11-09：第一人称问题不写缓存。
-        // 写进去就是把「某人的偏好」当成公共知识发给下一个提问者。
-        if (looksIdentityDependent(query)) {
-            log.info("[CACHE] query 含第一人称，答案只对提问者成立，跳过缓存写入：{}", abbreviate(query));
-            return;
-        }
+        // 答案侧两道兜底仍然留在这一层：它们检查的是**答案内容**，
+        // 与调用方的判定链无关，放在最靠近存储的地方最不容易漏。
         if (looksPersonalized(answer)) {
             log.info("[CACHE] 答案疑似含个性化内容，跳过缓存（跨用户共享安全阀）：{}", abbreviate(query));
             return;
         }
-        // D03 · 第二道闸门：时效性内容不缓存（主闸门在 AgentLoop：用过工具的轮次不写缓存）
         if (looksRealtime(answer)) {
             log.info("[CACHE] 答案含时效性内容，跳过缓存：{}", abbreviate(query));
             return;
         }
         try {
             Metadata metadata = Metadata.from(Map.of(
-                    "query", query,
-                    TIMESTAMP_KEY, System.currentTimeMillis()
+                    KEY_QUERY, query,
+                    KEY_TIMESTAMP, String.valueOf(System.currentTimeMillis()),
+                    KEY_SCOPE, SCOPE_PUBLIC,
+                    KEY_INDEX_VERSION, String.valueOf(Math.max(1, indexVersion)),
+                    KEY_TTL_CLASS, ttlClass == null ? CachePolicy.TtlClass.FACT.name() : ttlClass,
+                    KEY_EMBEDDING_MODEL, embeddingModelTag
             ));
-            TextSegment segment = TextSegment.from(answer, metadata);
-            store.addAll(List.of(embedCached(query)), List.of(segment));
-            log.info("[CACHE] 已缓存问答对（query={}）", abbreviate(query));
-            enforceCapacity();
+            store.addAll(List.of(embedCached(query)), List.of(TextSegment.from(answer, metadata)));
+            log.info("[CACHE] 已写入 L2（query={}, ttlClass={}, version={}, ttl={}s）",
+                    abbreviate(query), ttlClass, indexVersion, ttlSeconds);
+            maybeEnforceCapacity();
         } catch (Exception e) {
-            RedisShortCircuitException.rethrowIf(e);   // 短路必须冒泡，不能被降级逻辑吞掉
+            RedisShortCircuitException.rethrowIf(e);
             log.warn("语义缓存写入失败: {}", e.getMessage());
         }
     }
@@ -361,38 +386,76 @@ public class SemanticCache {
         return enabled;
     }
 
-    /** 校验条目是否过期：没有 cached_at 的历史条目按已过期处理 */
+    // ─────────────────────────── 内部 ───────────────────────────
+
+    private static String fmt(double score) {
+        return String.format("%.3f", score);
+    }
+
+    /**
+     * 是否过期：按条目的 {@code ttl_class} 取基础 TTL，再套同一个确定性抖动。
+     *
+     * <p>没有 {@code cached_at} 的历史条目按已过期处理（保持原有行为，等价于一次冷启动）。
+     * 没有 {@code ttl_class} 的历史条目按 FACT 处理（向后兼容）。
+     */
     private boolean isExpired(Metadata metadata) {
         if (metadata == null) {
             return true;
         }
-        String raw = metadata.getString(TIMESTAMP_KEY);
-        if (raw == null || raw.isBlank()) {
+        long cachedAt = parseTimestamp(metadata);
+        if (cachedAt <= 0) {
             return true;
+        }
+        CachePolicy.TtlClass ttlClass = CachePolicy.parseClass(metadata.getString(KEY_TTL_CLASS));
+        String key = metadata.getString(KEY_QUERY);
+        long ttlMillis = cachePolicy.effectiveTtlSeconds(ttlClass, key) * 1000L;
+        return System.currentTimeMillis() - cachedAt > ttlMillis;
+    }
+
+    private static long parseTimestamp(Metadata metadata) {
+        String raw = metadata.getString(KEY_TIMESTAMP);
+        if (raw == null || raw.isBlank()) {
+            return 0L;
         }
         try {
-            long cachedAt = Long.parseLong(raw);
-            return System.currentTimeMillis() - cachedAt > ttlMillis;
+            return Long.parseLong(raw.trim());
         } catch (NumberFormatException e) {
-            return true;
+            return 0L;
         }
+    }
+
+    /**
+     * 采样淘汰：每 {@code evictCheckEvery} 次写入才检查一次容量。
+     *
+     * <p>原实现每次 store 都同步 {@code count(*)} + 可能 DELETE，落在响应返回前。
+     * 缓存的容量控制不需要精确到「多一条就删」—— 多活几十条对内存没有影响，
+     * 但每次写入都多一次全表 count 是实打实的延迟。
+     */
+    private void maybeEnforceCapacity() {
+        if (evictCheckEvery <= 0) {
+            return;
+        }
+        if (writeCounter.incrementAndGet() % evictCheckEvery != 0) {
+            return;
+        }
+        enforceCapacity();
     }
 
     /** 容量上限：超出后按写入时间淘汰最旧的（近似 LRU） */
     private void enforceCapacity() {
         try {
-            vectorStoreAdmin.deleteOldestEntries(TABLE, TIMESTAMP_KEY, maxEntries);
+            int deleted = vectorStoreAdmin.deleteOldestEntries(TABLE, KEY_TIMESTAMP, maxEntries);
+            if (deleted > 0) {
+                log.info("[CACHE] 容量淘汰：删除 {} 条最旧条目（上限 {}）", deleted, maxEntries);
+            }
         } catch (Exception e) {
-            RedisShortCircuitException.rethrowIf(e);   // 短路必须冒泡，不能被降级逻辑吞掉
+            RedisShortCircuitException.rethrowIf(e);
             // 淘汰失败不影响读写：最坏是缓存表偏大
             log.warn("语义缓存容量淘汰失败（不影响读写）: {}", e.getMessage());
         }
     }
 
-    /**
-     * B4 安全阀：答案是否疑似个性化。
-     * 命中标记即不缓存 —— 保守策略：宁可少缓存一些，也不能让 A 的个人化回答被 B 命中。
-     */
+    /** B4 安全阀：答案是否疑似个性化 */
     private boolean looksPersonalized(String answer) {
         for (String marker : PERSONAL_MARKERS) {
             if (answer.contains(marker)) {
@@ -402,10 +465,7 @@ public class SemanticCache {
         return false;
     }
 
-    /**
-     * D03 兜底闸门：答案是否含时效性内容。
-     * 命中标记即不缓存 —— 见 {@link #REALTIME_MARKERS} 的代价说明。
-     */
+    /** D03 兜底闸门：答案是否含时效性内容 */
     private boolean looksRealtime(String answer) {
         for (String marker : REALTIME_MARKERS) {
             if (answer.contains(marker)) {

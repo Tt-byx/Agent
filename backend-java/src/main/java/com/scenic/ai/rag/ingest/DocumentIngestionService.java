@@ -2,6 +2,7 @@ package com.scenic.ai.rag.ingest;
 
 import com.scenic.ai.exception.RedisShortCircuitException;
 import com.scenic.ai.gateway.AgentMetrics;
+import com.scenic.ai.gateway.RagIndexVersion;
 import com.scenic.ai.rag.retrieve.Bm25Index;
 import com.scenic.ai.rag.store.VectorStoreAdmin;
 import dev.langchain4j.data.document.Metadata;
@@ -50,6 +51,8 @@ public class DocumentIngestionService {
     private final Bm25Index bm25Index;
     private final VectorStoreAdmin vectorStoreAdmin;
     private final AgentMetrics metrics;
+    /** 2026-11-10：知识库内容一变就 bump，让语义缓存的旧答案立即失效 */
+    private final RagIndexVersion indexVersion;
 
     public DocumentIngestionService(DocumentTextExtractor extractor,
                                     DocumentChunker chunker,
@@ -57,7 +60,8 @@ public class DocumentIngestionService {
                                     EmbeddingModel embeddingModel,
                                     Bm25Index bm25Index,
                                     VectorStoreAdmin vectorStoreAdmin,
-                                    AgentMetrics metrics) {
+                                    AgentMetrics metrics,
+                                    RagIndexVersion indexVersion) {
         this.extractor = extractor;
         this.chunker = chunker;
         this.storeProvider = storeProvider;
@@ -65,6 +69,7 @@ public class DocumentIngestionService {
         this.bm25Index = bm25Index;
         this.vectorStoreAdmin = vectorStoreAdmin;
         this.metrics = metrics;
+        this.indexVersion = indexVersion;
     }
 
     /** 导入结果 */
@@ -125,6 +130,10 @@ public class DocumentIngestionService {
 
         // ⑤ 向量库变了，关键词索引必须同步重建，否则 BM25 那一路检索不到新文档
         bm25Index.reload();
+        // ⑥ 2026-11-10：知识库内容变了，语义缓存里的旧答案全部作废。
+        // 不 bump 的话，门票从 210 调到 220 后，缓存仍会在 TTL（FACT 类 7 天）内报旧价 ——
+        // 这是「缓存看起来正常、内容已经错了」的那类问题，用户和监控都发现不了。
+        indexVersion.bump();
 
         report(onProgress, "completed", 100);
         log.info("文档 '{}' (id={}) 入库完成：{} 个 chunk（旧向量 {} 条）",
@@ -154,6 +163,8 @@ public class DocumentIngestionService {
         log.info("已清除文档 id={} 的全部向量", docId);
         // 向量库变了，关键词索引必须同步重建，否则 BM25 那一路还能检索到已删文档
         bm25Index.reload();
+        // 2026-11-10：删除同样要让缓存失效 —— 否则「文档已删、缓存里还有它的答案」
+        indexVersion.bump();
     }
 
     /**

@@ -2,6 +2,7 @@ package com.scenic.ai.controller;
 
 import com.scenic.ai.exception.RedisShortCircuitException;
 import com.scenic.ai.dto.Result;
+import com.scenic.ai.gateway.RagIndexVersion;
 import com.scenic.ai.rag.eval.RagEvalRunner;
 import com.scenic.ai.rag.ingest.DocumentIngestionService;
 import com.scenic.ai.rag.ingest.DocumentTextExtractor;
@@ -59,6 +60,10 @@ public class RagAdminController {
 
     @Autowired
     private VectorStoreAdmin vectorStoreAdmin;
+
+    /** 2026-11-10：手工重建索引后要让语义缓存失效 */
+    @Autowired
+    private RagIndexVersion indexVersion;
 
     @Value("${scenic.upload.dir:D:/scenic_uploads}")
     private String uploadDir;
@@ -203,7 +208,13 @@ public class RagAdminController {
     @PostMapping("/reload-index")
     public Result<?> reloadIndex() {
         bm25Index.reload();
-        return Result.success(Map.of("loaded", bm25Index.isLoaded(), "chunks", bm25Index.size()));
+        // 2026-11-10：手工重建同样算「知识库内容可能变了」，缓存要跟着失效。
+        // 宁可多失效一次（下次问答冷启动），也不能让旧答案继续被命中。
+        int version = indexVersion.bump();
+        return Result.success(Map.of(
+                "loaded", bm25Index.isLoaded(),
+                "chunks", bm25Index.size(),
+                "indexVersion", version));
     }
 
     /**
