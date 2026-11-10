@@ -64,6 +64,31 @@ public class ShortTermMemory {
                     + "return 1",
             Long.class);
 
+    /**
+     * 2026-11-10 · 滑窗出队：LRANGE + LTRIM 打包成一次 Lua 调用。
+     *
+     * <p>原实现是两条命令：{@code range} 取、{@code trim} 删。两条之间任何一个环节出问题，
+     * 状态都会不一致：
+     * <ul>
+     *   <li><b>取成功、删失败</b>（网络抖动 / 客户端超时）→ 这批消息既被摘要、又留在滑窗里，
+     *       下一轮会被**再取一次**，摘要里出现重复内容；</li>
+     *   <li><b>删成功、进程在解析或摘要前崩掉</b> → 消息从 Redis 消失了，摘要里也没有，
+     *       属于**永久丢失**（MySQL 里还有原文，但滑窗已经跳过它们）。</li>
+     * </ul>
+     *
+     * <p>Redis 执行 Lua 时是单线程原子的：取和删要么都生效、要么都不生效。
+     *
+     * <p><b>这个脚本修不了什么</b>：它只保证「取走」与「删除」是一个原子步。
+     * 取走之后、摘要写回之前如果进程崩溃，那批消息仍然会丢 ——
+     * 真正的 at-least-once 需要「先入待摘要队列、摘要成功再确认」，那是另一个量级的改动。
+     * 这里先消除最容易发生的那一半：两条命令之间的不一致。
+     */
+    private static final DefaultRedisScript<List> DRAIN_SCRIPT = new DefaultRedisScript<>(
+            "local items = redis.call('LRANGE', KEYS[1], 0, ARGV[1] - 1) "
+                    + "if #items > 0 then redis.call('LTRIM', KEYS[1], #items, -1) end "
+                    + "return items",
+            List.class);
+
     private final StringRedisTemplate redis;
     private final ObjectMapper objectMapper;
     /** 持久底座：Redis 过期后从这里恢复（2026-11-09 新增） */
@@ -265,19 +290,32 @@ public class ShortTermMemory {
      * 这个问题暂时不可达。但签名允许传 0，且失败是**静默的**（catch 吞掉异常、trim 成功后连日志都没有）——
      * 将来把守卫从 {@code >} 改成 {@code >=} 就是一次无声的全量记忆清空。
      * 所有「取 N 条」的 API 都该在入口挡住非正数。
+     *
+     * <p>2026-11-10：取 + 删改为一次 Lua 调用（见 {@link #DRAIN_SCRIPT}），
+     * 消除「取到了但没删掉」「删掉了但没取到」这两种中间态。
      */
+    @SuppressWarnings({"unchecked", "rawtypes"})
     public List<Turn> drain(String sessionId, long count) {
         List<Turn> drained = new ArrayList<>();
-        if (count <= 0) {
+        // D10 守卫：非正数直接返回，绝不交给 Redis 的负索引语义去处理
+        if (count <= 0 || sessionId == null || sessionId.isBlank()) {
             return drained;
         }
         try {
-            String key = KEY_PREFIX + sessionId;
-            List<String> raw = redis.opsForList().range(key, 0, count - 1);
-            if (raw != null && !raw.isEmpty()) {
-                redis.opsForList().trim(key, raw.size(), -1);
-                for (String item : raw) {
+            List<String> raw = redis.execute(
+                    DRAIN_SCRIPT,
+                    java.util.List.of(KEY_PREFIX + sessionId),
+                    String.valueOf(count));
+            if (raw == null || raw.isEmpty()) {
+                return drained;
+            }
+            for (String item : raw) {
+                try {
                     drained.add(objectMapper.readValue(item, Turn.class));
+                } catch (Exception ignored) {
+                    // 单条脏数据不能让整批丢掉。注意它已经从 list 里删除了，
+                    // 这里只能记日志（原文在 MySQL 里还有，可人工对账）。
+                    log.warn("短期记忆滑出时跳过一条无法解析的消息");
                 }
             }
         } catch (Exception e) {
