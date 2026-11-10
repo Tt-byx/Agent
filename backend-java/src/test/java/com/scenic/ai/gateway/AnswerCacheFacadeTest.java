@@ -77,7 +77,7 @@ class AnswerCacheFacadeTest {
 
     private static CachedAnswer answer(String text, String query, long ageMillis) {
         return new CachedAnswer(text, query, "FACT",
-                System.currentTimeMillis() - ageMillis);
+                System.currentTimeMillis() - ageMillis, 1.0);
     }
 
     // ─────────────────────────── 读 ───────────────────────────

@@ -75,7 +75,7 @@ public class RoutedStreamingChatModel implements StreamingChatModel {
                     retryPolicy,
                     metrics,
                     "[ROUTE-STREAM]",
-                    route -> invokeOnce(route, request, handler));
+                    (route, timing) -> invokeOnce(route, request, handler, timing));
 
         } catch (RouteExecutor.IrreversibleFailure e) {
             // 已经推过内容：不再重试/切换，把真实原因原样交给上层收尾
@@ -99,7 +99,8 @@ public class RoutedStreamingChatModel implements StreamingChatModel {
      */
     private ChatResponse invokeOnce(ModelRoute<StreamingChatModel> route,
                                     ChatRequest request,
-                                    StreamingChatResponseHandler handler) throws Exception {
+                                    StreamingChatResponseHandler handler,
+                                    RouteExecutor.RouteTiming timing) throws Exception {
 
         // 是否已经把增量推给客户端 —— 一旦推过，就跨过了「不可回退点」
         AtomicBoolean streamedToClient = new AtomicBoolean(false);
@@ -117,6 +118,10 @@ public class RoutedStreamingChatModel implements StreamingChatModel {
                 if (!accepting.get()) {
                     return;
                 }
+                // 2026-11-10（缺陷 17b）：第一个增量到达 = 首字时刻。
+                // 熔断器的「慢调用」按这段时长判断 —— 它量的是「服务响应得慢不慢」，
+                // 而不是「这条回答有多长」。后者会把长回答误判成模型故障。
+                timing.markFirstByte();
                 streamedToClient.set(true);
                 handler.onPartialResponse(partialResponse);
             }

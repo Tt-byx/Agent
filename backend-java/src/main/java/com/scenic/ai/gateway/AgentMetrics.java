@@ -271,6 +271,40 @@ public class AgentMetrics {
         agentRunsAborted.increment();
     }
 
+    /**
+     * 2026-11-10（缺陷 14 / 15）· **请求级**失败。
+     *
+     * <h3>为什么必须和调用级分开看</h3>
+     * 现有的 {@code scenic.llm.route.calls{result=failure}} 是**调用级** ——
+     * 一次模型调用失败就 +1。而一次用户请求最多包含 6 次模型调用
+     * （{@code max-steps: 6}），于是两者会彻底分叉：
+     *
+     * <pre>
+     * 场景：主模型全挂、每次都用 fallback 救回来
+     *
+     *   用户视角     6 次请求全部成功        （失败率 0%）
+     *   调用级指标   6 次失败 / 6 次调用      （失败率 100%）
+     * </pre>
+     *
+     * <p>这两个数都是真的，但它们回答的是不同问题：
+     * <ul>
+     *   <li>{@code route.calls{result=failure}}：**模型自身**健康吗？（用来决定熔断）</li>
+     *   <li>{@code runs.failed / runs}：**用户**感知到的失败是多少？（用来决定告警）</li>
+     * </ul>
+     *
+     * <p>只有调用级时，运维看到 100% 会以为「服务全挂了」，实际上用户毫无感知；
+     * 反过来只有请求级时，会漏掉「一直在降级、成本翻倍」这件事。
+     * 两个数必须并列。
+     */
+    public void runFailed() {
+        // 用 builder 而不是 counter(name, "description", ...) ——
+        // 后者会把 "description" 当成一个 tag，指标名后面会多出一条无意义的维度
+        Counter.builder("scenic.agent.runs.failed")
+                .description("用户感知到的失败（整轮没有任何模型能给出回答）")
+                .register(registry)
+                .increment();
+    }
+
     public void cacheHit() {
         cacheHits.increment();
     }

@@ -56,19 +56,61 @@ public class LangChain4jConfig {
     private long streamWaitTimeoutSeconds;
 
     // Wave 1 · 熔断参数
-    @Value("${llm.circuit-breaker.sliding-window-size:10}")
+    /**
+     * 2026-11-10（缺陷 16）· 窗口类型。
+     *
+     * <p><b>原先是 COUNT_BASED，这对景区是错的选择。</b>
+     * COUNT_BASED 的窗口是环形缓冲区，只在新调用进来时滚动，
+     * **不随时间流逝而变空**。推演：
+     *
+     * <pre>
+     * 14:00  连续 5 次失败 → 窗口 [F,F,F,F,F] → 熔断打开
+     * 14:00  30 秒后半开，2 次成功 → 关闭，但窗口里那 5 个 F 还在
+     * 17:00  三小时没人用，服务早就恢复了
+     *        第一个请求碰巧失败 → [F,F,F,F,F,S,S,S,S,F] → 60% ≥ 50% → 又打开
+     * </pre>
+     *
+     * <p>也就是说：三小时前的一次故障，会因为「中间没人调用」而一直留在窗口里。
+     * 景区是典型的「白天高峰、晚上几乎没流量」，这个坑一定会踩到。
+     * TIME_BASED 让旧调用随时间自然移出窗口，代价是极低流量下凑不够
+     * minimumNumberOfCalls、熔断不生效 —— 那反而是安全的默认。
+     */
+    @Value("${llm.circuit-breaker.sliding-window-type:TIME_BASED}")
+    private String cbSlidingWindowType;
+
+    /** TIME_BASED 时单位是**秒**；COUNT_BASED 时是**次数** */
+    @Value("${llm.circuit-breaker.sliding-window-size:60}")
     private int cbSlidingWindowSize;
 
-    @Value("${llm.circuit-breaker.minimum-number-of-calls:5}")
+    /**
+     * 2026-11-10（缺陷 15）· 5 → 20。
+     *
+     * <p>5 太小了：一次 5 步的请求 + 一次降级成功就能凑满窗口，
+     * 样本量根本不足以判断「模型是否真的不可用」。
+     * 一次网络抖动、一个超长上下文触发的 400，都可能凑够 5 次。
+     *
+     * <p>20 次的代价是「真故障时熔断打开得慢一点」，
+     * 但这期间请求会照常被 fallback 接住，用户几乎无感；
+     * 而误熔断的代价是整个候选被跳过 20~30 秒，影响面更大。
+     */
+    @Value("${llm.circuit-breaker.minimum-number-of-calls:20}")
     private int cbMinimumCalls;
 
     @Value("${llm.circuit-breaker.failure-rate-threshold:50}")
     private float cbFailureRateThreshold;
 
-    @Value("${llm.circuit-breaker.wait-duration-seconds:30}")
+    /** 2026-11-10（缺陷 17）· 30 → 20：TIME_BASED + 半开 5 次之后，恢复可以更快 */
+    @Value("${llm.circuit-breaker.wait-duration-seconds:20}")
     private long cbWaitSeconds;
 
-    @Value("${llm.circuit-breaker.half-open-calls:2}")
+    /**
+     * 2026-11-10（缺陷 17c）· 2 → 5。
+     *
+     * <p>半开只放 2 次，配合 50% 阈值 = 「两次里失败一次就重新打开 30 秒」。
+     * 对 LLM API 这种偶发 500 很常见的依赖，一次瞬时抖动就多等半分钟。
+     * 5 次能让 1 次抖动被稀释到 20%，低于阈值，探针通过。
+     */
+    @Value("${llm.circuit-breaker.half-open-calls:5}")
     private int cbHalfOpenCalls;
 
     /**
@@ -78,10 +120,19 @@ public class LangChain4jConfig {
      * 正常 2 秒、故障 30 秒，但状态码仍是 200 —— 失败率 0%，熔断器永远不打开，
      * 每个用户都白等 30 秒。这比直接报错更糟：报错至少能快速降级。
      *
-     * <p>阈值定在 40 秒是有意的：一次长回答 10~20 秒是正常的，压到 20 秒会误熔断；
-     * 40 秒基本只可能出现在下游拥塞时。慢调用率 80% 才打开，留出偶发抖动的余量。
+     * <p><b>2026-11-10（缺陷 17b）· 40 → 20，并且改为按 TTFT 度量</b>：
+     * 原先 40 秒这个数是按「同步调用的总时长」定的，对同步路径合理。
+     * 但流式路径的 {@code invokeOnce} 是**等整个流结束**才返回的，
+     * 所以它度量的是「从发起到最后一个 token」的总时长 ——
+     * 而 deepseek-flash 的推理 token 占输出大头，一条长回答跑 45 秒完全正常。
+     * 结果是「模型很健康，只是回答长」也可能把熔断器打开。
+     *
+     * <p>正确的健康信号是 **TTFT（首字延迟）**：首字慢说明服务拥塞，
+     * 总时长长只说明回答长。现在流式路径由 {@code RouteExecutor.TimedRouteCall}
+     * 上报首字时刻，熔断器按 TTFT 记时长（见 {@code RoutedStreamingChatModel}）。
+     * 20 秒对 TTFT 来说已经非常宽松 —— 正常首字 200~800ms。
      */
-    @Value("${llm.circuit-breaker.slow-call-duration-seconds:40}")
+    @Value("${llm.circuit-breaker.slow-call-duration-seconds:20}")
     private long cbSlowCallSeconds;
 
     @Value("${llm.circuit-breaker.slow-call-rate-threshold:80}")
@@ -229,7 +280,9 @@ public class LangChain4jConfig {
     @Bean
     public CircuitBreakerRegistry circuitBreakerRegistry() {
         CircuitBreakerConfig config = CircuitBreakerConfig.custom()
-                .slidingWindowType(CircuitBreakerConfig.SlidingWindowType.COUNT_BASED)
+                // 缺陷 16：TIME_BASED —— 让旧失败随时间自然老化，不会被三小时前的故障继续影响
+                .slidingWindowType(CircuitBreakerConfig.SlidingWindowType.valueOf(
+                        cbSlidingWindowType.trim().toUpperCase()))
                 .slidingWindowSize(cbSlidingWindowSize)
                 .minimumNumberOfCalls(cbMinimumCalls)
                 .failureRateThreshold(cbFailureRateThreshold)
@@ -239,7 +292,25 @@ public class LangChain4jConfig {
                 .waitDurationInOpenState(Duration.ofSeconds(cbWaitSeconds))
                 .permittedNumberOfCallsInHalfOpenState(cbHalfOpenCalls)
                 .automaticTransitionFromOpenToHalfOpenEnabled(true)
+                // 2026-11-10（缺陷 17a）：4xx 不算「模型不可用」。
+                //
+                // 401 鉴权失败、400 参数非法、404 模型不存在 —— 这些是**这个请求**的问题，
+                // 不是**这个候选**的问题。原来它们照样进 breaker.onError，
+                // 于是几个畸形请求就能把整个候选打上「不可用」的标签，而它其实好好的。
+                //
+                // ignoreExceptions 的语义是「既不算成功也不算失败，直接移出统计」，
+                // 正是这里要的：既不污染失败率，也不占用窗口样本。
+                .ignoreExceptions(
+                        dev.langchain4j.exception.InvalidRequestException.class,
+                        dev.langchain4j.exception.AuthenticationException.class)
                 .build();
+        log.info("[ROUTE] 熔断配置：{} 窗口 {}{} / 最少样本 {} 次 / 失败率 {}% / "
+                        + "慢调用 {}s 以上且占比 {}% / 打开 {}s / 半开放行 {} 次 / 忽略 4xx",
+                cbSlidingWindowType,
+                cbSlidingWindowSize,
+                "TIME_BASED".equalsIgnoreCase(cbSlidingWindowType) ? "s" : "次",
+                cbMinimumCalls, cbFailureRateThreshold,
+                cbSlowCallSeconds, cbSlowCallRateThreshold, cbWaitSeconds, cbHalfOpenCalls);
         return CircuitBreakerRegistry.of(config);
     }
 

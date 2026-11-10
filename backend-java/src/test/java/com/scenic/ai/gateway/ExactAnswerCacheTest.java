@@ -60,7 +60,7 @@ class ExactAnswerCacheTest {
     }
 
     private static CachedAnswer answer(String text) {
-        return new CachedAnswer(text, "灵山大佛多高", "FACT", 1_700_000_000_000L);
+        return new CachedAnswer(text, "灵山大佛多高", "FACT", 1_700_000_000_000L, 1.0);
     }
 
     @Test

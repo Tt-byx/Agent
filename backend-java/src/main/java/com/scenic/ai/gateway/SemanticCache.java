@@ -321,7 +321,8 @@ public class SemanticCache {
                         match.embedded().text(),
                         metadata.getString(KEY_QUERY),
                         metadata.getString(KEY_TTL_CLASS),
-                        parseTimestamp(metadata)));
+                        parseTimestamp(metadata),
+                        match.score()));
             }
             return result;
         } catch (Exception e) {

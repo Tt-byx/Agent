@@ -41,10 +41,57 @@ import java.util.concurrent.TimeUnit;
 @Slf4j
 public final class RouteExecutor {
 
-    /** 单次候选调用的实际动作。返回值就是「这次尝试成功的结果」。 */
+    /**
+     * 单次候选调用的实际动作。返回值就是「这次尝试成功的结果」。
+     *
+     * <p>2026-11-10（缺陷 17b）：多一个 {@link RouteTiming} 参数。
+     * 同步路径忽略它即可；流式路径必须在收到**第一个增量**时调
+     * {@link RouteTiming#markFirstByte()}，让熔断器按 TTFT 而不是整流时长判断健康度。
+     */
     @FunctionalInterface
     public interface RouteCall<M, T> {
-        T invoke(ModelRoute<M> route) throws Exception;
+        T invoke(ModelRoute<M> route, RouteTiming timing) throws Exception;
+    }
+
+    /**
+     * 一次尝试的计时器（2026-11-10 · 缺陷 17b）。
+     *
+     * <h3>为什么需要它</h3>
+     * 熔断器判断「慢调用」用的是调用方上报的耗时。同步路径上报总时长是对的 ——
+     * 它本来就是「发起到拿到完整回答」。
+     *
+     * <p>但流式路径的 {@code invokeOnce} 是**等整个流结束**才返回的，
+     * 上报的总时长等于「从发起到最后一个 token」。而 deepseek-flash 的推理 token
+     * 占输出大头，一条长回答跑 45 秒完全正常 —— 于是「模型很健康，只是回答长」
+     * 也会被记成慢调用，攒到 80% 就把熔断器打开了。
+     *
+     * <p>正确的健康信号是 **TTFT（首字延迟）**：首字慢说明服务拥塞，
+     * 总时长长只说明回答长。所以让调用方在收到第一个增量时打个点，
+     * 熔断器用「发起到首字」这段时长。
+     *
+     * <p><b>没打点怎么办</b>：回退成总时长。同步路径永远走这条分支，
+     * 行为与改造前完全一致。
+     */
+    public static final class RouteTiming {
+        private final long startAt = System.currentTimeMillis();
+        private final java.util.concurrent.atomic.AtomicLong firstByteAt =
+                new java.util.concurrent.atomic.AtomicLong(0);
+
+        /** 收到第一个增量时调用。重复调用只认第一次。 */
+        public void markFirstByte() {
+            firstByteAt.compareAndSet(0, System.currentTimeMillis());
+        }
+
+        /** 报给熔断器的耗时：有首字时刻就用它，否则用当前（= 总时长） */
+        long elapsedForBreaker() {
+            long firstByte = firstByteAt.get();
+            return (firstByte > 0 ? firstByte : System.currentTimeMillis()) - startAt;
+        }
+
+        /** 是否打过头字点（日志与测试用） */
+        public boolean hasFirstByte() {
+            return firstByteAt.get() > 0;
+        }
     }
 
     /**
@@ -98,10 +145,12 @@ public final class RouteExecutor {
             anyCandidateAttempted = true;
 
             for (int attempt = 1; attempt <= retryPolicy.maxAttempts(); attempt++) {
-                long start = System.currentTimeMillis();
+                // 每次尝试一个独立的计时器：重试时不能沿用上一次的首字时刻
+                RouteTiming timing = new RouteTiming();
                 try {
-                    T result = call.invoke(route);
-                    long costMillis = System.currentTimeMillis() - start;
+                    T result = call.invoke(route, timing);
+                    // 缺陷 17b：流式路径上报的是 TTFT，同步路径上报总时长
+                    long costMillis = timing.elapsedForBreaker();
                     breaker.onSuccess(costMillis, TimeUnit.MILLISECONDS);
                     metrics.routeSucceeded(route.name(), costMillis);
                     if (attempt > 1) {
@@ -113,7 +162,7 @@ public final class RouteExecutor {
                 } catch (IrreversibleFailure e) {
                     // 已推流后失败：不能再重试、不能再换候选（否则用户看到重复内容）。
                     // 熔断器仍要记这一笔 —— 它确实失败了，只是没法补救。
-                    long costMillis = System.currentTimeMillis() - start;
+                    long costMillis = timing.elapsedForBreaker();
                     breaker.onError(costMillis, TimeUnit.MILLISECONDS, e.getCause());
                     metrics.routeFailed(route.name());
                     log.warn("{} {} 在已推流后失败，无法重试/切换候选：{}",
@@ -122,7 +171,7 @@ public final class RouteExecutor {
 
                 } catch (Exception e) {
                     RedisShortCircuitException.rethrowIf(e);   // 短路必须冒泡，不能被降级逻辑吞掉
-                    long costMillis = System.currentTimeMillis() - start;
+                    long costMillis = timing.elapsedForBreaker();
                     boolean retriable = retryPolicy.isRetriable(e);
                     boolean hasNextAttempt = attempt < retryPolicy.maxAttempts();
 

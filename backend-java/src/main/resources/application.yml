@@ -99,18 +99,36 @@ llm:
     base-backoff-ms: 500
     max-backoff-ms: 5000
   # Wave 1 · 熔断：主备各自独立窗口；打开后请求直接跳过该候选，避免故障放大
+  #
+  # 2026-11-10 按缺陷 15/16/17 重调：
   circuit-breaker:
-    sliding-window-size: 10
-    minimum-number-of-calls: 5
+    # 缺陷 16：COUNT_BASED → TIME_BASED。
+    # COUNT_BASED 的窗口只在新调用进来时滚动，不随时间变空 ——
+    # 景区「白天高峰、晚上没流量」，三小时前的一次故障会一直留在窗口里，
+    # 第二天第一个请求碰巧失败就又触发熔断。TIME_BASED 让旧失败自然老化。
+    sliding-window-type: TIME_BASED
+    # TIME_BASED 时单位是秒。60 秒 ≈ 一次完整对话的时长，足够攒出判断样本
+    sliding-window-size: 60
+    # 缺陷 15：5 → 20。一次 6 步的请求就能贡献 6 个样本，
+    # 5 次的窗口意味着「一次请求 + 一次降级」就能触发判定 —— 样本量根本不够。
+    # 20 次意味着至少 4 次完整请求，才认为「这个候选真的不可用」。
+    minimum-number-of-calls: 20
     failure-rate-threshold: 50
-    wait-duration-seconds: 30
-    half-open-calls: 2
+    # 缺陷 17：30 → 20。TIME_BASED + 半开 5 次之后，恢复可以更快
+    wait-duration-seconds: 20
+    # 缺陷 17c：2 → 5。两次里失败一次就是 50%，一次瞬时抖动就重开 20 秒；
+    # 5 次能把单次抖动稀释到 20%，低于阈值，探针通过。
+    half-open-calls: 5
     # 2026-10-29（D28）· 慢调用也算故障。
     # LLM 最典型的故障不是报错而是「变慢」：状态码仍是 200，失败率 0%，
     # 只按失败率熔断的话熔断器永远不打开，每个用户都白等。
-    # 40s 是有意放宽的：一次长回答 10~20s 属正常，压到 20s 会误熔断；
-    # 慢调用率到 80% 才打开，给偶发抖动留余量。
-    slow-call-duration-seconds: 40
+    #
+    # 缺陷 17b：40 → 20，**并且流式路径改为按 TTFT 度量**。
+    # 原先 40 秒是按「同步调用总时长」定的，但流式的 invokeOnce 要等整个流结束，
+    # 它量到的是「整流时长」—— 一条长回答跑 45 秒很正常，会被误判成模型故障。
+    # 现在流式上报首字延迟：首字慢才是服务拥塞，总时长长只说明回答长。
+    # 20 秒对 TTFT 极其宽松（正常 200~800ms）。
+    slow-call-duration-seconds: 20
     slow-call-rate-threshold: 80
   # P8 · 备用模型（同厂商双档降级）。⚠️ 2026-11-04 起两者都是 deepseek-flash（省钱），
   # 降级已失效；上线前改回双档或换不同厂商。

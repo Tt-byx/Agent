@@ -181,17 +181,16 @@ public class AgentLoop {
         // UserMessage / AiMessage 按顺序排进消息数组。模型不必再从「游客: …」这种
         // 文字前缀里推断谁说的，轮次结构由消息本身的 role 表达。
         //
-        // 2026-11-10：这一步**前移到缓存查询之前**。原因是缓存的条件 B 需要
-        // 「本轮注入了多少条长期偏好」—— 一旦 system 里带了「这位游客带孩子」，
-        // 答案就不再是公共知识。代价是缓存命中时多算一次 recall（约几十毫秒），
-        // 相比命中省下的整轮 Agent（2~4 秒）可以接受。
+        // 2026-11-10：**先只取长期偏好，不拼 system**。
+        // 缓存的条件 B 只需要「有没有注入偏好」这个数字，而拼完整 system 还要
+        // 读一次会话摘要（Redis GET）+ 字符串拼接 —— 缓存命中时这些都是白做的。
+        // 所以顺序是：recall → 查缓存 → 命中就返回（不拼）→ 未命中才拼。
         boolean firstTurn = shortTermMemory.size(sessionId) == 0;
-        SystemPrompt assembled = buildSystemMessage(systemPrompt, sessionId, memoryKey, userMessage);
-        String systemText = assembled.text();
+        List<String> preferences = recallPreferences(memoryKey, userMessage);
 
         // ===== P8：语义缓存命中则直接返回，跳过整条链路 =====
         AnswerCacheFacade.CacheContext cacheCtx = new AnswerCacheFacade.CacheContext(
-                userMessage, sessionId, firstTurn, assembled.preferenceCount());
+                userMessage, sessionId, firstTurn, preferences.size());
         var cached = answerCache.lookup(cacheCtx);
         if (cached.isPresent()) {
             // D16：命中缓存也要记进滑窗，否则下一轮的指代（"它"）无处可解。
@@ -203,6 +202,8 @@ public class AgentLoop {
             return new Result(cached.get(), List.of(), 0, true, "CACHE_HIT");
         }
 
+        // 未命中，现在才值得拼 system
+        String systemText = assembleSystem(systemPrompt, sessionId, preferences);
         List<ChatMessage> messages = new ArrayList<>();
         messages.add(SystemMessage.from(systemText));
         // 剩余预算归零而不是留负数：system 本身超预算时（配置填得很小），
@@ -242,6 +243,10 @@ public class AgentLoop {
                 metrics.agentStep(step, "model", System.currentTimeMillis() - modelStart);
                 log.error("Agent 第 {} 步模型调用失败: {}", step, e.getMessage(), e);
                 metrics.runAborted();
+                // 2026-11-10（缺陷 14/15）：请求级失败。与调用级的
+                // scenic.llm.route.calls{result=failure} 并列 ——
+                // 那个数说「模型自身失败了几次」，这个数说「用户遇到了几次失败」。
+                metrics.runFailed();
                 metrics.degrade("model");
                 return new Result(MODEL_ERROR_ANSWER, trace, step - 1, false, "MODEL_ERROR");
             }
@@ -384,14 +389,13 @@ public class AgentLoop {
     public Result runStreaming(String sessionId, String memoryKey, String question, StreamSink sink) {
         metrics.runStarted();
 
-        // 1. 组装 system 文本（缓存条件 B 需要 preferenceCount，理由见 runWith）
+        // 1. 只取长期偏好（缓存的条件 B 需要），先不拼 system —— 理由见 runWith
         boolean firstTurn = shortTermMemory.size(sessionId) == 0;
-        SystemPrompt assembled = buildSystemMessage(baseSystemPrompt, sessionId, memoryKey, question);
-        String systemText = assembled.text();
+        List<String> preferences = recallPreferences(memoryKey, question);
 
         // 2. 缓存命中：流式路径同样受益（直接给完整答案，不再调模型）
         AnswerCacheFacade.CacheContext cacheCtx = new AnswerCacheFacade.CacheContext(
-                question, sessionId, firstTurn, assembled.preferenceCount());
+                question, sessionId, firstTurn, preferences.size());
         java.util.Optional<String> cached = answerCache.lookup(cacheCtx);
         if (cached.isPresent()) {
             String answer = cached.get();
@@ -404,6 +408,9 @@ public class AgentLoop {
             sink.onDone(answer);
             return new Result(answer, List.of(), 0, true, "CACHE_HIT");
         }
+
+        // 未命中，现在才拼 system
+        String systemText = assembleSystem(baseSystemPrompt, sessionId, preferences);
 
         // 与同步路径同一套三段式（见 runWith）：改了这里必须同步改那里，
         // 否则流式与非流式看到的历史结构不一致，同一个问题两条路径答得不一样。
@@ -484,6 +491,7 @@ public class AgentLoop {
                 metrics.agentStep(step, "model", System.currentTimeMillis() - modelStart);
                 log.error("[STREAM] 第 {} 步模型调用失败: {}", step, e.getMessage(), e);
                 metrics.runAborted();
+                metrics.runFailed();
                 metrics.degrade("model");
                 sink.onError(MODEL_ERROR_ANSWER);
                 return new Result(MODEL_ERROR_ANSWER, trace, step - 1, false, "MODEL_ERROR");
@@ -591,12 +599,35 @@ public class AgentLoop {
      * （不能用 memoryKey —— 登录用户的 memoryKey 是 {@code user:{id}}，永远不等于会话 ID，
      * 那样短期记忆会形同虚设）。
      */
-    private SystemPrompt buildSystemMessage(String basePrompt, String sessionId, String memoryKey, String query) {
-        StringBuilder sb = new StringBuilder(basePrompt);
-
-        // 1) 长期偏好（跨会话共享，按 memoryKey）
+    /**
+     * 只取长期偏好，**不拼 system**。
+     *
+     * <p>2026-11-10 从 {@code buildSystemMessage} 里拆出来，因为缓存的条件 B
+     * 只需要「有没有注入偏好」这个数字。而拼完整 system 还要读一次会话摘要
+     * （Redis GET）并做字符串拼接 —— 缓存命中时这些都是白做的。
+     *
+     * <p>拆开之后，命中路径的成本是「一次 recall」，未命中路径与原来完全一致。
+     */
+    private List<String> recallPreferences(String memoryKey, String query) {
         List<String> preferences = longTermMemory.recall(memoryKey, query);
         metrics.memoryRecalled(preferences.size());
+        return preferences;
+    }
+
+    /**
+     * 拼 system 文本：人设 + 长期偏好 + 会话摘要。
+     *
+     * <p>不包含任何历史对话 —— 近期轮次由 {@link #loadRecentMessages} 返回结构化的
+     * {@code UserMessage} / {@code AiMessage}，按真实顺序排进消息数组。
+     *
+     * <p>Wave 6 留下的约束仍在：短期记忆与摘要都按 <b>sessionId</b> 读写
+     * （不能用 memoryKey —— 登录用户的 memoryKey 是 {@code user:{id}}，永远不等于会话 ID，
+     * 那样短期记忆会形同虚设）。
+     */
+    private String assembleSystem(String basePrompt, String sessionId, List<String> preferences) {
+        StringBuilder sb = new StringBuilder(basePrompt);
+
+        // 1) 长期偏好（跨会话共享，按 memoryKey 取，由调用方传入）
         if (!preferences.isEmpty()) {
             sb.append("\n\n【关于这位游客的长期偏好（来自历史对话，可主动利用）】\n");
             for (int i = 0; i < preferences.size(); i++) {
@@ -610,19 +641,8 @@ public class AgentLoop {
             sb.append("\n\n【本会话此前内容的摘要】\n").append(summary).append('\n');
         }
 
-        // 2026-11-10：把「注入了多少条偏好」一起返回。
-        // 缓存的条件 B 需要它 —— 一旦 system 里带了「这位游客带孩子」，
-        // 答案就不再是公共知识，缓存下来会发给下一个人。
-        return new SystemPrompt(sb.toString(), preferences.size());
+        return sb.toString();
     }
-
-    /**
-     * 组装结果。
-     *
-     * @param text            system 文本（人设 + 长期偏好 + 摘要）
-     * @param preferenceCount 本轮注入的长期偏好条数，供缓存的条件 B 使用
-     */
-    private record SystemPrompt(String text, int preferenceCount) {}
 
     /**
      * 读取近期对话并映射成**结构化消息**（2026-11-09 新增）。

@@ -72,12 +72,23 @@ public class AnswerCacheFacade {
     /**
      * 允许进缓存的工具。没调用工具的回答（纯知识）也允许 —— 由 {@code toolsUsed.isEmpty()} 放行。
      *
-     * <p><b>2026-11-10 修正</b>：移除了 {@code checkSpotStatus}。
-     * 它按小时推算拥挤度，输出必然含「当前游客较多」，本来就会被答案侧
-     * {@code looksRealtime} 100% 拦掉 —— 白名单里有它等于没有，还会误导后来的人
-     * 以为「实时工具也能缓存」。现在只剩两项，语义干净：知识检索 + 路线推荐。
+     * <p><b>2026-11-10 修正 · checkSpotStatus 移出</b>：它按小时推算拥挤度，
+     * 输出必然含「当前游客较多」，本来就会被答案侧 {@code looksRealtime} 100% 拦掉 ——
+     * 白名单里有它等于没有，还会误导后来的人以为「实时工具也能缓存」。
+     *
+     * <p><b>2026-11-10 修正 · calculateTicketPrice 加入</b>：
+     * 它是**纯函数** —— 输入（游客类型、人数）相同，输出永远相同，不依赖时间、天气、库存。
+     * 之前不缓存它，导致 PRICE 这个 TTL 档位从来没被用过：
+     * 问票价必然调这个工具，条件 C 一拦，PRICE 档形同虚设。
+     *
+     * <p>⚠️ <b>票价本身改变时要清缓存</b>：单价写死在 {@code ScenicTools} 里，
+     * 改价必然要发版。发版后旧的 L1 条目（Redis，TTL 24h）仍在，
+     * 会在一天内继续报旧价。所以改价的操作步骤里要加一步：
+     * {@code redis-cli --scan --pattern 'cache:exact:*' | xargs redis-cli DEL}。
+     * 更彻底的办法是把价格版本编进 key，但那要等价格从代码搬到配置再说。
      */
-    static final Set<String> CACHEABLE_TOOLS = Set.of("searchKnowledgeBase", "recommendRoute");
+    static final Set<String> CACHEABLE_TOOLS =
+            Set.of("searchKnowledgeBase", "recommendRoute", "calculateTicketPrice");
 
     private final ExactAnswerCache exactCache;
     private final SemanticCache semanticCache;
@@ -120,7 +131,9 @@ public class AnswerCacheFacade {
      */
     public Optional<String> lookup(CacheContext ctx) {
         if (mode == Mode.OFF) {
-            metrics.cacheMiss();
+            // 2026-11-10：OFF 时不记 cacheMiss。
+            // 缓存根本没启用，「未命中」这个说法没有意义 —— 记了只会让
+            // 「缓存未命中率」这个指标虚高，看起来像缓存不工作。
             return Optional.empty();
         }
         Optional<Hit> hit = lookupInternal(ctx);
@@ -168,8 +181,13 @@ public class AnswerCacheFacade {
             long costMs = (System.nanoTime() - start) / 1_000_000;
             metrics.cacheLayer("exact", "hit", costMs);
             CachedAnswer answer = exact.get();
-            return Optional.of(new Hit(answer.answer(), "exact", 1.0,
-                    answer.query(), ageMillis(answer.cachedAt())));
+            long age = ageMillis(answer.cachedAt());
+            // 2026-11-10：L1 命中同样要记年龄。原先只在语义分支记，
+            // 导致「命中的条目有多旧」这个分布只覆盖了一半流量，
+            // TTL 分档是否合理没法完整验证。
+            metrics.cacheEntryAge(age);
+            return Optional.of(new Hit(answer.answer(), "exact", answer.score(),
+                    answer.query(), age));
         }
         metrics.cacheLayer("exact", "miss", (System.nanoTime() - start) / 1_000_000);
 
@@ -195,7 +213,7 @@ public class AnswerCacheFacade {
             metrics.cacheLayer("semantic", "hit", costMs);
             metrics.cacheEntryAge(ageMillis(candidate.cachedAt()));
             return Optional.of(new Hit(candidate.answer(), "semantic",
-                    0.0,   // 相似度在 SemanticCache 内部已用于排序，这里不再回传
+                    candidate.score(),
                     candidate.query(), ageMillis(candidate.cachedAt())));
         }
         metrics.cacheLayer("semantic", "miss", costMs);
@@ -234,7 +252,7 @@ public class AnswerCacheFacade {
         long ttlSeconds = cachePolicy.effectiveTtlSeconds(ttlClass, normalized);
         int version = indexVersion.current();
 
-        CachedAnswer payload = new CachedAnswer(answer, ctx.query(), ttlClass.name(),
+        CachedAnswer payload = CachedAnswer.exact(answer, ctx.query(), ttlClass.name(),
                 System.currentTimeMillis());
 
         // L1 与 L2 用同一个 ttlSeconds —— 各算一遍是这个方案里最容易埋下的分叉

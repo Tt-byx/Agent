@@ -57,7 +57,9 @@ public class RoutedChatModel implements ChatModel {
                 retryPolicy,
                 metrics,
                 "[ROUTE]",
-                route -> {
+                (route, timing) -> {
+                    // 同步路径不用 timing：一次 chat() 的耗时就是「发起到拿到完整回答」，
+                    // 没有「首字 vs 整流」的区别（缺陷 17b 只影响流式）
                     ChatResponse response = route.model().chat(request);
                     // token 计数放在这里而不是 AgentLoop：只有路由层知道
                     // 这次回答实际由哪个候选产出，成本才能按模型（flash / pro）归因
