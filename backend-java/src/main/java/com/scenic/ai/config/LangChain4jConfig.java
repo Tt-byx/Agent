@@ -104,6 +104,39 @@ public class LangChain4jConfig {
     private long cbWaitSeconds;
 
     /**
+     * 2026-11-11（缺陷 19）· 主备**错峰恢复**。
+     *
+     * <p>主备现在是同一个模型（deepseek-flash，见 R9），故障同源：
+     * 主模型挂了备模型必然一起挂 → 同时打开 → 20 秒后又**同时**进入半开 →
+     * 两条路由各只放 5 个探针 → 降级链路在恢复窗口里完全失效，
+     * 因为两条路都在「试探」而不是「服务」。
+     *
+     * <p>让 fallback 的打开时长比 primary 长（默认 40s 对 20s），
+     * 就能保证任何时刻最多只有一条路由处于半开：等 primary 探完，
+     * fallback 已经关闭了，用户最多是「降级到备用」，不会报错。
+     *
+     * <p><b>这只是缓解，不是 R9 的替代</b>：真正的解法是换成不同厂商的备用模型，
+     * 让故障不同源。但在那之前，错峰能把恢复期的失败率从 90% 降下来。
+     */
+    @Value("${llm.circuit-breaker.fallback-wait-duration-seconds:40}")
+    private long cbFallbackWaitSeconds;
+
+    /**
+     * 2026-11-11（缺陷 18）· 半开期「排队等许可」的上限。
+     *
+     * <p>熔断器在半开态只发 {@code half-open-calls} 个许可，之后一律拒绝，
+     * 且**被拒的请求不排队**。低并发 RPC 下这没问题（5 个探针够用），
+     * 但 chat 的一个许可要占用一整个回答的时长（10~20 秒），
+     * 5 个许可在 100 并发下就是 95% 的拒绝率。
+     *
+     * <p>1500ms 是折中：足以让大部分请求熬到前一批探针结束，
+     * 又不至于把调用线程占太久（AgentLoop 的整轮预算 120 秒，1.5 秒可忽略）。
+     * 设为 0 则退回「立刻拒绝」的老行为。
+     */
+    @Value("${llm.circuit-breaker.half-open-wait-ms:1500}")
+    private long cbHalfOpenWaitMs;
+
+    /**
      * 2026-11-10（缺陷 17c）· 2 → 5。
      *
      * <p>半开只放 2 次，配合 50% 阈值 = 「两次里失败一次就重新打开 30 秒」。
@@ -130,9 +163,27 @@ public class LangChain4jConfig {
      * <p>正确的健康信号是 **TTFT（首字延迟）**：首字慢说明服务拥塞，
      * 总时长长只说明回答长。现在流式路径由 {@code RouteExecutor.TimedRouteCall}
      * 上报首字时刻，熔断器按 TTFT 记时长（见 {@code RoutedStreamingChatModel}）。
-     * 20 秒对 TTFT 来说已经非常宽松 —— 正常首字 200~800ms。
+     *
+     * <p><b>2026-11-11（缺陷 21 修正）· 20 → 45，并且承认流式这一半没有真正修好</b>：
+     * 上一版把阈值压到 20 秒是按 TTFT 的正常值（0.2~0.8s）算的，但**这个 breaker
+     * 是同步和流式共用的**，于是同一个 20 秒对两条路径意味着完全不同的事：
+     *
+     * <pre>
+     * 流式  TTFT 0.2~0.8s  → 阈值 20s 等于永远不触发（D28 想解决的「变慢」，在主流式路径上没生效）
+     * 同步  总时长 5~25s   → 阈值 20s 约等于正常值，复杂问题频繁被判慢调用
+     *        高峰期 80% 请求都是复杂问题 → 慢调用率 80% → 因为「系统很忙」而熔断
+     * </pre>
+     *
+     * <p>「忙」被判成「坏」，是慢调用熔断最容易走偏的地方 ——
+     * 对 chat 用户来说，等 25 秒拿到答案，比立刻收到「服务不可用」要好。
+     *
+     * <p>所以先把**会错杀的那一半**修掉：45 秒（正常 5~25s 的约 2 倍余量）。
+     * 流式那一半没有用第二个阈值，因为拆 breaker 会破坏「同步/流式共享故障状态」
+     * （D15 的核心设计：主模型挂了，两条路径要一起跳过，否则故障被放大）。
+     * 代价是流式没有慢调用熔断，只保留 TTFT 的**观测**（{@code scenic.llm.route.ttft}），
+     * 等到有足够数据再决定要不要为它单独拆一个 breaker。
      */
-    @Value("${llm.circuit-breaker.slow-call-duration-seconds:20}")
+    @Value("${llm.circuit-breaker.slow-call-duration-seconds:45}")
     private long cbSlowCallSeconds;
 
     @Value("${llm.circuit-breaker.slow-call-rate-threshold:80}")
@@ -211,7 +262,7 @@ public class LangChain4jConfig {
                 cbSlidingWindowSize, cbMinimumCalls, cbFailureRateThreshold,
                 cbSlowCallSeconds, cbSlowCallRateThreshold, cbWaitSeconds, cbHalfOpenCalls);
 
-        return new RoutedChatModel(routes, metrics, retryPolicy);
+        return new RoutedChatModel(routes, metrics, retryPolicy, cbHalfOpenWaitMs);
     }
 
     // ───────────────────────── 流式路径（/api/chat/stream，Wave 5） ─────────────────────────
@@ -266,7 +317,8 @@ public class LangChain4jConfig {
                     circuitBreakerRegistry.circuitBreaker(fallbackName)));
         }
 
-        return new RoutedStreamingChatModel(routes, metrics, retryPolicy, streamWaitTimeoutSeconds);
+        return new RoutedStreamingChatModel(routes, metrics, retryPolicy,
+                streamWaitTimeoutSeconds, cbHalfOpenWaitMs);
     }
 
     // ───────────────────────── 共享的熔断器注册表 ─────────────────────────
@@ -279,7 +331,37 @@ public class LangChain4jConfig {
      */
     @Bean
     public CircuitBreakerRegistry circuitBreakerRegistry() {
-        CircuitBreakerConfig config = CircuitBreakerConfig.custom()
+        CircuitBreakerRegistry registry = CircuitBreakerRegistry.of(buildConfig(cbWaitSeconds));
+
+        // 2026-11-11（缺陷 19）· 主备错峰恢复。
+        //
+        // 预先把 fallback 的熔断器注册进去，用更长的打开时长。
+        // circuitBreaker(name, config) 的语义是「按名取，取不到才用传入的 config 创建」，
+        // 所以后面 chatModel() / streamingChatModel() 直接 circuitBreaker(fallbackName)
+        // 拿到的就是这一个，不需要把 config 传来传去。
+        if (fallbackEnabled) {
+            String fallbackName = "fallback:" + fallbackModel;
+            registry.circuitBreaker(fallbackName,
+                    buildConfig(Math.max(cbWaitSeconds + 1, cbFallbackWaitSeconds)));
+            log.info("[ROUTE] 主备错峰恢复：primary 打开 {}s / fallback 打开 {}s —— "
+                            + "保证任何时刻最多只有一条路由处于半开",
+                    cbWaitSeconds, Math.max(cbWaitSeconds + 1, cbFallbackWaitSeconds));
+        }
+
+        log.info("[ROUTE] 熔断配置：{} 窗口 {}{} / 最少样本 {} 次 / 失败率 {}% / "
+                        + "慢调用 {}s 以上且占比 {}% / 半开放行 {} 次 / 半开排队等 {}ms / 忽略 4xx",
+                cbSlidingWindowType,
+                cbSlidingWindowSize,
+                "TIME_BASED".equalsIgnoreCase(cbSlidingWindowType) ? "s" : "次",
+                cbMinimumCalls, cbFailureRateThreshold,
+                cbSlowCallSeconds, cbSlowCallRateThreshold, cbHalfOpenCalls, cbHalfOpenWaitMs);
+
+        return registry;
+    }
+
+    /** 熔断配置只写一份，primary 与 fallback 的差别仅在于打开时长 */
+    private CircuitBreakerConfig buildConfig(long waitSeconds) {
+        return CircuitBreakerConfig.custom()
                 // 缺陷 16：TIME_BASED —— 让旧失败随时间自然老化，不会被三小时前的故障继续影响
                 .slidingWindowType(CircuitBreakerConfig.SlidingWindowType.valueOf(
                         cbSlidingWindowType.trim().toUpperCase()))
@@ -289,7 +371,7 @@ public class LangChain4jConfig {
                 // D28：慢调用与失败一样，都是「这个候选现在不能用」的信号
                 .slowCallDurationThreshold(Duration.ofSeconds(cbSlowCallSeconds))
                 .slowCallRateThreshold(cbSlowCallRateThreshold)
-                .waitDurationInOpenState(Duration.ofSeconds(cbWaitSeconds))
+                .waitDurationInOpenState(Duration.ofSeconds(waitSeconds))
                 .permittedNumberOfCallsInHalfOpenState(cbHalfOpenCalls)
                 .automaticTransitionFromOpenToHalfOpenEnabled(true)
                 // 2026-11-10（缺陷 17a）：4xx 不算「模型不可用」。
@@ -304,14 +386,6 @@ public class LangChain4jConfig {
                         dev.langchain4j.exception.InvalidRequestException.class,
                         dev.langchain4j.exception.AuthenticationException.class)
                 .build();
-        log.info("[ROUTE] 熔断配置：{} 窗口 {}{} / 最少样本 {} 次 / 失败率 {}% / "
-                        + "慢调用 {}s 以上且占比 {}% / 打开 {}s / 半开放行 {} 次 / 忽略 4xx",
-                cbSlidingWindowType,
-                cbSlidingWindowSize,
-                "TIME_BASED".equalsIgnoreCase(cbSlidingWindowType) ? "s" : "次",
-                cbMinimumCalls, cbFailureRateThreshold,
-                cbSlowCallSeconds, cbSlowCallRateThreshold, cbWaitSeconds, cbHalfOpenCalls);
-        return CircuitBreakerRegistry.of(config);
     }
 
     /**

@@ -48,11 +48,14 @@ public class RoutedStreamingChatModel implements StreamingChatModel {
     private final AgentMetrics metrics;
     private final RetryPolicy retryPolicy;
     private final long waitTimeoutSeconds;
+    /** 半开期等许可的上限（缺陷 18） */
+    private final long halfOpenWaitMs;
 
     public RoutedStreamingChatModel(List<ModelRoute<StreamingChatModel>> routes,
                                     AgentMetrics metrics,
                                     RetryPolicy retryPolicy,
-                                    long waitTimeoutSeconds) {
+                                    long waitTimeoutSeconds,
+                                    long halfOpenWaitMs) {
         if (routes == null || routes.isEmpty()) {
             throw new IllegalArgumentException("至少要配置一条流式模型路由");
         }
@@ -60,6 +63,7 @@ public class RoutedStreamingChatModel implements StreamingChatModel {
         this.metrics = metrics;
         this.retryPolicy = retryPolicy;
         this.waitTimeoutSeconds = waitTimeoutSeconds;
+        this.halfOpenWaitMs = Math.max(0, halfOpenWaitMs);
         log.info("[ROUTE-STREAM] 流式路由就绪：{} 条（{}），单候选最多 {} 次尝试",
                 routes.size(), routes.stream().map(ModelRoute::name).toList(),
                 retryPolicy.maxAttempts());
@@ -75,6 +79,7 @@ public class RoutedStreamingChatModel implements StreamingChatModel {
                     retryPolicy,
                     metrics,
                     "[ROUTE-STREAM]",
+                    halfOpenWaitMs,
                     (route, timing) -> invokeOnce(route, request, handler, timing));
 
         } catch (RouteExecutor.IrreversibleFailure e) {
@@ -157,6 +162,10 @@ public class RoutedStreamingChatModel implements StreamingChatModel {
         }
 
         recordTokenUsage(route.name(), request, response);
+        // 缺陷 21：TTFT 只观测，不参与熔断判定 —— 理由见 AgentMetrics#routeTtft
+        if (timing.hasFirstByte()) {
+            metrics.routeTtft(route.name(), timing.elapsedForBreaker());
+        }
         return response;
     }
 

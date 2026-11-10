@@ -73,6 +73,50 @@ public class AgentMetrics {
         registry.counter("scenic.llm.route.calls", "route", route, "result", "skipped").increment();
     }
 
+    /**
+     * 2026-11-11（缺陷 22）· 跳过原因分布。
+     *
+     * <p>原来只有「跳过总数」，看不出是**依赖真的坏了**还是**半开名额配少了**。
+     * 这两个原因的处理方式完全相反：
+     *
+     * <ul>
+     *   <li>{@code reason=open} —— 依赖确实不可用，等它自己恢复，不用管</li>
+     *   <li>{@code reason=half_open_saturated} —— 依赖可能已经好了，
+     *       只是 5 个探针许可不够用。这时候该调大
+     *       {@code permittedNumberOfCallsInHalfOpenState} 或
+     *       {@code half-open-wait-ms}，而不是干等</li>
+     * </ul>
+     *
+     * <p>用一个**独立指标名**而不是给 {@code route.calls} 加 reason 标签：
+     * 那个指标被成功/失败共用，标签集合必须保持一致，否则同一 metric family
+     * 下会出现不同维度组合，Grafana 查询容易踩坑。
+     */
+    public void routeSkipped(String route, String reason) {
+        routeSkipped(route);
+        registry.counter("scenic.llm.route.skip.reason",
+                "route", safeTag(route), "reason", safeTag(reason)).increment();
+    }
+
+    /**
+     * 2026-11-11（缺陷 21）· 流式首字延迟（TTFT）分布。
+     *
+     * <p><b>为什么只观测、不参与熔断</b>：熔断器是同步/流式共用的，
+     * 只有一个 {@code slowCallDurationThreshold}。而两条路径的正常范围差两个数量级：
+     * 流式 TTFT 0.2~0.8s，同步总时长 5~25s。同一个阈值不可能对两边都合理。
+     *
+     * <p>要真正分开，必须拆成两个 breaker —— 但那会破坏「同步/流式共享故障状态」：
+     * 主模型挂了，一条路径熔断了、另一条还在傻打，故障被放大。
+     * 那是 D15 花大力气解决的问题，不能为了慢调用检测把它换回去。
+     *
+     * <p>所以先把它变成**可见的**：有了这条分布，就能回答
+     * 「TTFT 到底多少算异常」「有多少比例的请求 TTFT 超过 5 秒」，
+     * 再决定要不要为此单独拆一个 breaker。
+     */
+    public void routeTtft(String route, long ttftMillis) {
+        registry.summary("scenic.llm.route.ttft", "route", safeTag(route), "unit", "ms")
+                .record(ttftMillis);
+    }
+
     // ───────────────────────── token 与成本 ─────────────────────────
 
     /**

@@ -33,16 +33,20 @@ public class RoutedChatModel implements ChatModel {
     private final List<ModelRoute<ChatModel>> routes;
     private final AgentMetrics metrics;
     private final RetryPolicy retryPolicy;
+    /** 半开期等许可的上限（缺陷 18：别让 90% 的请求在恢复窗口里被直接拒绝） */
+    private final long halfOpenWaitMs;
 
     public RoutedChatModel(List<ModelRoute<ChatModel>> routes,
                            AgentMetrics metrics,
-                           RetryPolicy retryPolicy) {
+                           RetryPolicy retryPolicy,
+                           long halfOpenWaitMs) {
         if (routes == null || routes.isEmpty()) {
             throw new IllegalArgumentException("至少要配置一条模型路由");
         }
         this.routes = List.copyOf(routes);
         this.metrics = metrics;
         this.retryPolicy = retryPolicy;
+        this.halfOpenWaitMs = Math.max(0, halfOpenWaitMs);
         log.info("[ROUTE] 模型路由就绪：{} 条（{}），单候选最多 {} 次尝试（分级退避）",
                 routes.size(),
                 routes.stream().map(ModelRoute::name).toList(),
@@ -57,6 +61,7 @@ public class RoutedChatModel implements ChatModel {
                 retryPolicy,
                 metrics,
                 "[ROUTE]",
+                halfOpenWaitMs,
                 (route, timing) -> {
                     // 同步路径不用 timing：一次 chat() 的耗时就是「发起到拿到完整回答」，
                     // 没有「首字 vs 整流」的区别（缺陷 17b 只影响流式）

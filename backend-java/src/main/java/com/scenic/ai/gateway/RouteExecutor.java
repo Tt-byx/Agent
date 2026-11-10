@@ -128,6 +128,7 @@ public final class RouteExecutor {
                                    RetryPolicy retryPolicy,
                                    AgentMetrics metrics,
                                    String logTag,
+                                   long halfOpenWaitMs,
                                    RouteCall<M, T> call) {
         Throwable lastFailure = null;
         boolean anyCandidateAttempted = false;
@@ -137,9 +138,10 @@ public final class RouteExecutor {
             // 熔断打开（或半开未取到许可）→ 直接跳过，不再白打一次。
             // 关键点：熔断状态必须参与路由决策，否则「熔断形同虚设」——
             // 主模型持续故障时，每个请求仍会先打一次主模型、失败后再切备，故障被放大成 N 倍流量。
-            if (!breaker.tryAcquirePermission()) {
-                log.warn("{} {} 处于熔断状态，本次请求直接跳过", logTag, route.name());
-                metrics.routeSkipped(route.name());
+            //
+            // 2026-11-11（缺陷 18）：但「半开期没抢到许可」和「熔断打开」是两件事 ——
+            // 前者只是名额用完了，后者才是「继续打没有意义」。详见 acquirePermission。
+            if (!acquirePermission(breaker, metrics, logTag, route.name(), halfOpenWaitMs)) {
                 continue;
             }
             anyCandidateAttempted = true;
@@ -213,5 +215,76 @@ public final class RouteExecutor {
         throw lastFailure instanceof RuntimeException runtimeException
                 ? runtimeException
                 : new IllegalStateException("所有模型候选均调用失败", lastFailure);
+    }
+
+    /**
+     * 取一次调用许可（2026-11-11 · 缺陷 18）。
+     *
+     * <h3>为什么不能只调 tryAcquirePermission</h3>
+     * 熔断器在 HALF_OPEN 状态只发 {@code permittedNumberOfCallsInHalfOpenState} 个许可，
+     * 之后一律拒绝，**被拒的请求不排队，直接跳到下一个候选**。
+     *
+     * <p>这个设计诞生于低并发 RPC：每秒几个请求，放行 5 个探针完全够用，
+     * 被拒的那几个重试一下就好。但 chat 是**长耗时、高并发**：
+     *
+     * <pre>
+     * 一个许可被占用的时长 = 一整条回答（10~20 秒），不是毫秒级
+     * 5 个许可            ≈ 5 个并发上限
+     * 100 并发            → 90 个请求在半开期被直接拒绝
+     * </pre>
+     *
+     * <p>于是时间线变成：主备同时熔断（同模型，故障同源）→ 20 秒后同时半开 →
+     * 只有 10 个请求在跑，其余 90% 立刻收到「AI 服务暂时不可用」。
+     * <b>而这一刻模型可能已经完全恢复</b> —— 用户感知到的失败，是熔断器造成的。
+     *
+     * <h3>改法：半开期短暂排队，而不是立刻失败</h3>
+     * 没抢到许可时等一会儿（默认 1.5 秒），拿到就执行，拿不到再跳过。
+     * 排队等的是「许可名额」，不是「模型响应」，代价很小；
+     * 收益是把「90% 立刻失败」变成「少量几百毫秒的延迟」。
+     *
+     * <p><b>为什么不排队等 OPEN</b>：OPEN 要等满 {@code waitDurationInOpenState}（20 秒）
+     * 才转半开，等这么久没有意义 —— 直接切下一个候选更好。
+     */
+    private static boolean acquirePermission(CircuitBreaker breaker, AgentMetrics metrics,
+                                             String logTag, String routeName, long halfOpenWaitMs) {
+        if (breaker.tryAcquirePermission()) {
+            return true;
+        }
+
+        CircuitBreaker.State state = breaker.getState();
+        if (state != CircuitBreaker.State.HALF_OPEN || halfOpenWaitMs <= 0) {
+            // 缺陷 22：区分「真的熔断了」和「半开名额用完」—— 两者在指标上必须是两个数。
+            // 前者说明依赖坏了，后者说明许可配少了。修复动作完全不同。
+            metrics.routeSkipped(routeName, state == CircuitBreaker.State.HALF_OPEN
+                    ? "half_open_saturated" : "open");
+            log.warn("{} {} 处于 {} 状态，本次请求直接跳过", logTag, routeName, state);
+            return false;
+        }
+
+        long start = System.currentTimeMillis();
+        long deadline = start + halfOpenWaitMs;
+        while (System.currentTimeMillis() < deadline) {
+            try {
+                // 加随机抖动：否则被拒的请求会在同一毫秒一起醒来抢许可（惊群）
+                Thread.sleep(20 + java.util.concurrent.ThreadLocalRandom.current().nextInt(40));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                metrics.routeSkipped(routeName, "half_open_interrupted");
+                return false;
+            }
+            if (breaker.tryAcquirePermission()) {
+                log.info("{} {} 半开期排队 {}ms 后拿到许可", logTag, routeName,
+                        System.currentTimeMillis() - start);
+                return true;
+            }
+            if (breaker.getState() != CircuitBreaker.State.HALF_OPEN) {
+                // 状态变了（已关闭或又被打开），继续等没有意义
+                metrics.routeSkipped(routeName, "half_open_state_changed");
+                return false;
+            }
+        }
+        metrics.routeSkipped(routeName, "half_open_saturated");
+        log.warn("{} {} 半开期排队 {}ms 仍未拿到许可，跳过", logTag, routeName, halfOpenWaitMs);
+        return false;
     }
 }
