@@ -104,6 +104,16 @@ public class AgentLoop {
 
     /** 单次工具结果的 token 上限。超过即截断并标注，避免一条就吃掉整个预算。 */
     private final int maxToolResultTokens;
+
+    /**
+     * 收口调用的最低剩余预算（2026-11-13 · 缺陷：收口不受整体超时约束）。
+     *
+     * <p>剩余预算低于这个值时，不调模型，直接给兜底话术 ——
+     * 一次收口调用正常要 2~5 秒，剩余预算比这还少，大概率跑不完。
+     * 而模型客户端的 HTTP 超时是 120 秒，真等下去最坏能把「120 秒的整体预算」
+     * 拖成 240 秒。
+     */
+    private final long convergeMinBudgetMs;
     /** Wave 5 · 流式路径专用（SSE）；同步路径仍用 chatModel */
     private final StreamingChatModel streamingChatModel;
     /** 2026-10-29（D13）· 摘要异步执行（单线程，保证同一会话的摘要串行、不互相覆盖） */
@@ -123,6 +133,7 @@ public class AgentLoop {
                      @Value("${agent.context.max-tokens:10000}") int maxContextTokens,
                      @Value("${agent.context.max-tool-tokens:10000}") int maxToolTokens,
                      @Value("${agent.context.max-tool-result-tokens:3400}") int maxToolResultTokens,
+                     @Value("${agent.converge-min-budget-ms:5000}") long convergeMinBudgetMs,
                      TokenCounter tokenCounter,
                      @Value("${agent.system-prompt:prompts/scenic-agent-system.txt}") String systemPromptPath)
             throws IOException {
@@ -145,6 +156,7 @@ public class AgentLoop {
         this.tokenCounter = tokenCounter;
         // 工具结果预算：累计上限至少要比单次上限大，否则第一条就被截断没有意义
         this.maxToolResultTokens = Math.max(100, maxToolResultTokens);
+        this.convergeMinBudgetMs = Math.max(0, convergeMinBudgetMs);
         this.maxToolTokens = Math.max(this.maxToolResultTokens, maxToolTokens);
         log.info("上下文预算：{} token（工具结果累计 {} / 单次 {}），最坏总上下文约 {} token",
                 maxContextTokens, this.maxToolTokens, this.maxToolResultTokens,
@@ -223,7 +235,7 @@ public class AgentLoop {
             if (System.currentTimeMillis() > deadline) {
                 log.warn("Agent 整体超时（{}s），已执行 {} 步，降级返回", timeoutSeconds, step - 1);
                 metrics.runAborted();
-                String closing = convergeAfterAbort(messages);
+                String closing = convergeAfterAbort(messages, deadline);
                 // D16：超时也记录（有内容才记），下一轮才有上下文
                 recordDegradedTurn(sessionId, userMessage, closing);
                 return new Result(closing, trace, step - 1, false, "TIMEOUT");
@@ -316,7 +328,7 @@ public class AgentLoop {
 
         log.warn("Agent 达到最大步数 {}，触发强制收口", maxSteps);
         metrics.runAborted();
-        String closing = convergeAfterAbort(messages);
+        String closing = convergeAfterAbort(messages, deadline);
         // D16：步数上限也记录（有内容才记）
         recordDegradedTurn(sessionId, userMessage, closing);
         return new Result(closing, trace, maxSteps, false, "MAX_STEPS");
@@ -439,7 +451,7 @@ public class AgentLoop {
             if (System.currentTimeMillis() > deadline) {
                 log.warn("[STREAM] Agent 整体超时（{}s），已执行 {} 步，收口返回", timeoutSeconds, step - 1);
                 metrics.runAborted();
-                String closing = convergeAfterAbort(messages);
+                String closing = convergeAfterAbort(messages, deadline);
                 recordDegradedTurn(sessionId, question, closing);
                 sink.onDone(closing);
                 return new Result(closing, trace, step - 1, false, "TIMEOUT");
@@ -574,7 +586,7 @@ public class AgentLoop {
 
         log.warn("[STREAM] 达到最大步数 {}，触发强制收口", maxSteps);
         metrics.runAborted();
-        String closing = convergeAfterAbort(messages);
+        String closing = convergeAfterAbort(messages, deadline);
         recordDegradedTurn(sessionId, question, closing);
         sink.onDone(closing);
         return new Result(closing, trace, maxSteps, false, "MAX_STEPS");
@@ -973,16 +985,54 @@ public class AgentLoop {
         }
     }
 
-    private String abbreviate(String text, int max) {
-        if (text == null) {
+    private String abbreviate(String text, int max) {        if (text == null) {
             return "";
         }
         String flat = text.replace("\r", "").replace("\n", " ").strip();
         return flat.length() <= max ? flat : flat.substring(0, max) + "...";
     }
 
-    /** 去掉工具再问一次，让模型基于已拿到的信息收口 */
-    private String convergeAfterAbort(List<ChatMessage> messages) {
+    /**
+     * 收口调用是否还有足够预算（抽成静态方法是为了可单测）。
+     *
+     * <p>边界用 {@code >=}：剩余预算恰好等于下限时仍然调用 ——
+     * 那个值是「一次收口大概要多久」的估计，不是硬性不可逾越的线，
+     * 卡在等号上直接放弃没有道理。
+     *
+     * <p>deadline 已经过去时 {@code deadline - now} 是负数，自然不通过。
+     */
+    static boolean canAffordConverge(long deadline, long minBudgetMs) {
+        return deadline - System.currentTimeMillis() >= minBudgetMs;
+    }
+
+    /**
+     * 去掉工具再问一次，让模型基于已拿到的信息收口。
+     *
+     * <p><b>2026-11-13 修复</b>：原先这个方法**完全不受 deadline 约束**。
+     * 循环里的每一步都检查剩余预算，但收口发生在循环之外 ——
+     * 于是「整体超时 120 秒」只约束了循环，没约束循环之后的这一下。
+     *
+     * <p>最坏情况：循环跑满 120 秒 → 进入超时分支 → 调收口 →
+     * 模型客户端的 HTTP 超时又是 120 秒 → <b>总耗时 240 秒</b>。
+     * 而 SseEmitter 的超时是 300 秒，连接不断，用户就是干等 4 分钟。
+     *
+     * <p>修法是承认「收口是尽力而为」：剩余预算不足 {@code converge-min-budget-ms} 时
+     * 直接返回兜底话术，不为一次大概率超时的调用再等一轮。
+     *
+     * <p><b>这仍然不是硬超时</b>：剩余预算充裕时，这次调用最坏还能等满模型客户端的
+     * HTTP 超时（120 秒）。要彻底封死得把它扔进带超时的线程池，
+     * 但那时「步数收口」会多一个线程池的开销，而它通常根本不超时 —— 不划算。
+     * 真正会出问题的是「超时分支 + 剩余预算很少」，那种情况被下面的判断挡住了。
+     *
+     * @param deadline 本轮的整体截止时刻（epoch millis）
+     */
+    private String convergeAfterAbort(List<ChatMessage> messages, long deadline) {
+        if (!canAffordConverge(deadline, convergeMinBudgetMs)) {
+            log.warn("[CONVERGE] 收口预算不足（剩余 {}ms < {}ms），跳过模型调用直接兜底",
+                    deadline - System.currentTimeMillis(), convergeMinBudgetMs);
+            return FALLBACK_ANSWER;
+        }
+
         List<ChatMessage> closing = new ArrayList<>(messages);
         closing.add(UserMessage.from(
                 "（系统提示）已达到本次任务的执行步数上限。请**只根据上面已经获得的信息**给出最终回答。"
