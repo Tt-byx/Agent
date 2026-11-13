@@ -1,6 +1,6 @@
 package com.scenic.ai.web;
 
-import com.scenic.ai.gateway.AgentMetrics;
+import com.scenic.ai.observability.AgentMetrics;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;

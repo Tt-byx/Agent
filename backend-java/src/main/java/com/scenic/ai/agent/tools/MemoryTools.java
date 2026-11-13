@@ -1,6 +1,6 @@
 package com.scenic.ai.agent.tools;
 
-import com.scenic.ai.gateway.AgentMetrics;
+import com.scenic.ai.observability.AgentMetrics;
 import com.scenic.ai.memory.LongTermMemory;
 import dev.langchain4j.agent.tool.P;
 import dev.langchain4j.agent.tool.Tool;

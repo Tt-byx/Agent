@@ -1,5 +1,6 @@
-package com.scenic.ai.gateway;
+package com.scenic.ai.gateway.cache;
 
+import com.scenic.ai.observability.AgentMetrics;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;

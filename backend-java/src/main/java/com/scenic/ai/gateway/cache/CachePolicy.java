@@ -1,4 +1,4 @@
-package com.scenic.ai.gateway;
+package com.scenic.ai.gateway.cache;
 
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;

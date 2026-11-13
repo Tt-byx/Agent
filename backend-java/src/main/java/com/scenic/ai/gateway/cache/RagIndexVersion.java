@@ -1,4 +1,4 @@
-package com.scenic.ai.gateway;
+package com.scenic.ai.gateway.cache;
 
 import com.scenic.ai.exception.RedisShortCircuitException;
 import lombok.extern.slf4j.Slf4j;

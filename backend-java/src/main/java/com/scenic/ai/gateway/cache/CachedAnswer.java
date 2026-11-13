@@ -1,4 +1,4 @@
-package com.scenic.ai.gateway;
+package com.scenic.ai.gateway.cache;
 
 /**
  * 缓存里的「一条问答」（2026-11-10）。

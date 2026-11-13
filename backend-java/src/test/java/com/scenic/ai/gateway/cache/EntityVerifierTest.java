@@ -1,4 +1,4 @@
-package com.scenic.ai.gateway;
+package com.scenic.ai.gateway.cache;
 
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.params.ParameterizedTest;

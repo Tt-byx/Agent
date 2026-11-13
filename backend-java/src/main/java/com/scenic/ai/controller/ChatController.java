@@ -6,7 +6,7 @@ import com.scenic.ai.dto.ChatRequest;
 import com.scenic.ai.dto.ChatResponse;
 import com.scenic.ai.dto.Result;
 import com.scenic.ai.exception.ApiException;
-import com.scenic.ai.gateway.RateLimiter;
+import com.scenic.ai.gateway.resilience.RateLimiter;
 import com.scenic.ai.service.ChatService;
 import com.scenic.ai.web.TraceIdFilter;
 import jakarta.servlet.http.HttpServletRequest;

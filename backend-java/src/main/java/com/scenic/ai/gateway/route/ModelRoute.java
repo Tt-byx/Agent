@@ -1,4 +1,4 @@
-package com.scenic.ai.gateway;
+package com.scenic.ai.gateway.route;
 
 import io.github.resilience4j.circuitbreaker.CircuitBreaker;
 

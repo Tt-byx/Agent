@@ -1,7 +1,7 @@
 package com.scenic.ai.web;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.scenic.ai.gateway.RateLimiter;
+import com.scenic.ai.gateway.resilience.RateLimiter;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;

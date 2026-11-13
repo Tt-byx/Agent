@@ -1,4 +1,4 @@
-package com.scenic.ai.gateway;
+package com.scenic.ai.gateway.cache;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.scenic.ai.exception.RedisShortCircuitException;

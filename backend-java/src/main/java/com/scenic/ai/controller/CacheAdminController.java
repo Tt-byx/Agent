@@ -1,9 +1,9 @@
 package com.scenic.ai.controller;
 
 import com.scenic.ai.dto.Result;
-import com.scenic.ai.gateway.AnswerCacheFacade;
-import com.scenic.ai.gateway.CacheNormalizer;
-import com.scenic.ai.gateway.EntityExtractor;
+import com.scenic.ai.gateway.cache.AnswerCacheFacade;
+import com.scenic.ai.gateway.cache.CacheNormalizer;
+import com.scenic.ai.gateway.cache.EntityExtractor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.web.bind.annotation.PostMapping;

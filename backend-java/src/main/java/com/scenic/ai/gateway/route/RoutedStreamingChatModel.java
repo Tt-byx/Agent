@@ -1,6 +1,7 @@
-package com.scenic.ai.gateway;
+package com.scenic.ai.gateway.route;
 
 import com.scenic.ai.exception.RedisShortCircuitException;
+import com.scenic.ai.observability.AgentMetrics;
 import dev.langchain4j.model.chat.StreamingChatModel;
 import dev.langchain4j.model.chat.request.ChatRequest;
 import dev.langchain4j.model.chat.response.ChatResponse;

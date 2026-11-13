@@ -1,6 +1,7 @@
-package com.scenic.ai.gateway;
+package com.scenic.ai.gateway.cache;
 
 import com.scenic.ai.exception.RedisShortCircuitException;
+import com.scenic.ai.observability.AgentMetrics;
 import com.scenic.ai.rag.store.VectorStoreAdmin;
 import dev.langchain4j.data.document.Metadata;
 import dev.langchain4j.data.segment.TextSegment;

@@ -1,5 +1,6 @@
-package com.scenic.ai.gateway;
+package com.scenic.ai.gateway.route;
 
+import com.scenic.ai.observability.AgentMetrics;
 import dev.langchain4j.data.message.AiMessage;
 import dev.langchain4j.data.message.ChatMessage;
 import dev.langchain4j.data.message.ToolExecutionResultMessage;

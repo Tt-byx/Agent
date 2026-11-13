@@ -115,8 +115,12 @@ python test_multi_turn.py
 Agent/
 ├── backend-java/              # Spring Boot 后端
 │   ├── src/main/java/com/scenic/ai/
-│   │   ├── agent/            # AgentLoop、工具
-│   │   ├── gateway/          # 缓存、限流、幂等、路由
+│   │   ├── agent/            # AgentLoop、工具、多 Agent 编排
+│   │   ├── gateway/
+│   │   │   ├── route/        # 模型路由：候选排序、熔断跳过、重试、主备切换
+│   │   │   ├── cache/        # 答案缓存：L1 精确 + L2 语义 + 实体校验
+│   │   │   └── resilience/   # 请求准入：限流、幂等
+│   │   ├── observability/    # AgentMetrics（全项目指标的唯一出口）
 │   │   ├── memory/           # 短期/长期记忆
 │   │   ├── rag/              # 检索、重排、向量库
 │   │   └── controller/       # REST API

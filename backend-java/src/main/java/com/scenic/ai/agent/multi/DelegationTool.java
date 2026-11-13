@@ -1,7 +1,7 @@
 package com.scenic.ai.agent.multi;
 
 import com.scenic.ai.agent.core.AgentLoop;
-import com.scenic.ai.gateway.AgentMetrics;
+import com.scenic.ai.observability.AgentMetrics;
 import dev.langchain4j.agent.tool.P;
 import dev.langchain4j.agent.tool.Tool;
 import dev.langchain4j.agent.tool.ToolMemoryId;

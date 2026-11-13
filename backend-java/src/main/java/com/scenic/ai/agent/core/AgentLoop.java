@@ -1,7 +1,7 @@
 package com.scenic.ai.agent.core;
 
-import com.scenic.ai.gateway.AgentMetrics;
-import com.scenic.ai.gateway.AnswerCacheFacade;
+import com.scenic.ai.observability.AgentMetrics;
+import com.scenic.ai.gateway.cache.AnswerCacheFacade;
 import com.scenic.ai.memory.LongTermMemory;
 import com.scenic.ai.memory.ShortTermMemory;
 import com.scenic.ai.util.TokenCounter;

@@ -2,7 +2,7 @@ package com.scenic.ai.controller;
 
 import com.scenic.ai.exception.RedisShortCircuitException;
 import com.scenic.ai.dto.Result;
-import com.scenic.ai.gateway.RagIndexVersion;
+import com.scenic.ai.gateway.cache.RagIndexVersion;
 import com.scenic.ai.rag.eval.RagEvalRunner;
 import com.scenic.ai.rag.ingest.DocumentIngestionService;
 import com.scenic.ai.rag.ingest.DocumentTextExtractor;

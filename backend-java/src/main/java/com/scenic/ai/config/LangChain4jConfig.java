@@ -1,10 +1,10 @@
 package com.scenic.ai.config;
 
-import com.scenic.ai.gateway.AgentMetrics;
-import com.scenic.ai.gateway.ModelRoute;
-import com.scenic.ai.gateway.RetryPolicy;
-import com.scenic.ai.gateway.RoutedChatModel;
-import com.scenic.ai.gateway.RoutedStreamingChatModel;
+import com.scenic.ai.observability.AgentMetrics;
+import com.scenic.ai.gateway.route.ModelRoute;
+import com.scenic.ai.gateway.route.RetryPolicy;
+import com.scenic.ai.gateway.route.RoutedChatModel;
+import com.scenic.ai.gateway.route.RoutedStreamingChatModel;
 import dev.langchain4j.model.chat.ChatModel;
 import dev.langchain4j.model.chat.StreamingChatModel;
 import dev.langchain4j.model.openai.OpenAiChatModel;

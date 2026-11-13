@@ -1,8 +1,8 @@
 package com.scenic.ai.rag.ingest;
 
 import com.scenic.ai.exception.RedisShortCircuitException;
-import com.scenic.ai.gateway.AgentMetrics;
-import com.scenic.ai.gateway.RagIndexVersion;
+import com.scenic.ai.observability.AgentMetrics;
+import com.scenic.ai.gateway.cache.RagIndexVersion;
 import com.scenic.ai.rag.retrieve.Bm25Index;
 import com.scenic.ai.rag.store.VectorStoreAdmin;
 import dev.langchain4j.data.document.Metadata;

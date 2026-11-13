@@ -8,7 +8,7 @@ import com.scenic.ai.dto.ChatResponse;
 import com.scenic.ai.entity.ChatMessage;
 import com.scenic.ai.entity.Conversation;
 import com.scenic.ai.exception.ApiException;
-import com.scenic.ai.gateway.IdempotencyStore;
+import com.scenic.ai.gateway.resilience.IdempotencyStore;
 import com.scenic.ai.mapper.ChatMessageMapper;
 import com.scenic.ai.mapper.ConversationMapper;
 import com.scenic.ai.security.CurrentUser;

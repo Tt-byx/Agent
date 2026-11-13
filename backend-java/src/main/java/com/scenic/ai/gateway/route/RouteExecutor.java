@@ -1,6 +1,7 @@
-package com.scenic.ai.gateway;
+package com.scenic.ai.gateway.route;
 
 import com.scenic.ai.exception.RedisShortCircuitException;
+import com.scenic.ai.observability.AgentMetrics;
 import io.github.resilience4j.circuitbreaker.CircuitBreaker;
 import lombok.extern.slf4j.Slf4j;
 

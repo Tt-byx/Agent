@@ -1,4 +1,4 @@
-package com.scenic.ai.gateway;
+package com.scenic.ai.observability;
 
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
@@ -121,7 +121,7 @@ public class AgentMetrics {
 
     /**
      * Wave 3 · token 用量（带 route 标签）。
-     * 由 {@link RoutedChatModel} 打点 —— 只有它知道这次回答实际由哪个候选产出，
+     * 由 {@code RoutedChatModel} 打点 —— 只有它知道这次回答实际由哪个候选产出，
      * 因此成本可以按模型归因（flash 与 pro 的单价不同）。
      */
     public void tokens(Integer input, Integer output, String route) {
