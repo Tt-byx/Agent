@@ -26,6 +26,7 @@ import java.util.List;
 public class MultiAgentOrchestrator {
 
     private final AgentLoop agentLoop;
+    private final DelegationTool delegationTool;
     private final boolean enabled;
     private final AgentToolbox supervisorToolbox;
     private final String supervisorPrompt;
@@ -38,6 +39,7 @@ public class MultiAgentOrchestrator {
                                   @Value("${agent.system-prompt:prompts/scenic-agent-system.txt}") String promptPath)
             throws IOException {
         this.agentLoop = agentLoop;
+        this.delegationTool = delegationTool;
         this.enabled = enabled;
 
         // Supervisor 的工具箱里**只有委派工具** —— 它自己不碰业务工具。
@@ -69,7 +71,48 @@ public class MultiAgentOrchestrator {
         return enabled;
     }
 
+    /**
+     * 同步编排（REST 入口）。
+     *
+     * <p>委派计数的生命周期由这里负责：{@code beginRun} 开一轮，
+     * {@code endRun} 放 finally。<b>不能省</b> —— 少了 begin 就是「读到上一轮的计数」，
+     * 少了 end 就是「这一轮的计数留给下一个请求」，两个方向都是串号。
+     */
     public AgentLoop.Result orchestrate(String sessionId, String memoryKey, String userMessage) {
-        return agentLoop.runWith(sessionId, memoryKey, userMessage, supervisorToolbox, supervisorPrompt);
+        delegationTool.beginRun();
+        try {
+            return agentLoop.runWith(sessionId, memoryKey, userMessage, supervisorToolbox, supervisorPrompt);
+        } finally {
+            delegationTool.endRun();
+        }
+    }
+
+    /**
+     * 流式编排（SSE 入口）。
+     *
+     * <p><b>2026-11-13 修正（原先流式路径根本不看多 Agent 开关）</b>：
+     * {@code ChatServiceImpl.chat()} 里有 {@code isEnabled() ? orchestrate(...) : run(...)}，
+     * 但 {@code chatStream()} 直接调 {@code agentLoop.runStreaming(...)}，完全绕过了开关。
+     * 后果是「打开 agent.multi.enabled 之后，走 SSE 的用户依然是单 Agent」——
+     * 没有报错、没有日志，只是同一个问题在网页上和 Postman 里答得不一样。
+     *
+     * <p>Supervisor 的循环本身是流式的（每个专家返回后，Supervisor 汇总那一步会逐 token 推出），
+     * 所以接到 {@code runStreamingWith} 上就能正常工作。前端的步骤指示器靠
+     * {@code onStepStart}/{@code onStepEnd} 照常工作，不需要改协议。
+     *
+     * <p>唯一的行为差异：**委派专家期间 SSE 是静默的** —— 专家跑的是一整轮同步 ReAct
+     * （可能 5~15 秒），这期间没有 token 可推。这不是缺陷，是「用同步工具做子任务」
+     * 的固有代价；要让这段时间也有输出，得把专家循环也改成流式再透传，
+     * 那是另一个量级的改动。
+     */
+    public AgentLoop.Result orchestrateStreaming(String sessionId, String memoryKey,
+                                                 String userMessage, AgentLoop.StreamSink sink) {
+        delegationTool.beginRun();
+        try {
+            return agentLoop.runStreamingWith(sessionId, memoryKey, userMessage,
+                    supervisorToolbox, supervisorPrompt, sink);
+        } finally {
+            delegationTool.endRun();
+        }
     }
 }

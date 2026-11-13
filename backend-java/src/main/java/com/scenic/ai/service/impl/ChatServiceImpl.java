@@ -194,7 +194,15 @@ public class ChatServiceImpl implements ChatService {
         // Wave 5 补漏：会话确定后立刻把 sessionId 下发给前端，
         // 否则前端拿不到它，无法把后续消息归到同一会话（详见 StreamSink#onSession）。
         sink.onSession(sessionId);
-        AgentLoop.Result result = agentLoop.runStreaming(sessionId, memoryKey, request.getMessage(), sink);
+        // 3. 与同步路径**同一个开关**：默认单 Agent，开启 agent.multi 后走 Supervisor 编排。
+        //
+        // 2026-11-13 修正：原先这里直接调 agentLoop.runStreaming(...)，完全绕过了
+        // multiAgentOrchestrator —— 表现为「打开多 Agent 之后，走 SSE 的用户依然是单 Agent」，
+        // 没有报错也没有日志，只是同一个问题在网页上和 Postman 里答得不一样。
+        // 这类「两条路径只改了一条」的漏点，和 MODEL_ERROR 不落库那次是同一个成因。
+        AgentLoop.Result result = multiAgentOrchestrator.isEnabled()
+                ? multiAgentOrchestrator.orchestrateStreaming(sessionId, memoryKey, request.getMessage(), sink)
+                : agentLoop.runStreaming(sessionId, memoryKey, request.getMessage(), sink);
 
         ChatMessage aiMsg = new ChatMessage();
         aiMsg.setConversationId(conversationId);

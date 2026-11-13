@@ -34,28 +34,85 @@ import java.util.Map;
 @Slf4j
 public class DelegationTool {
 
-    /** 同一专家在窗口内最多被委派几次 */
+    /** 同一专家在一轮编排内最多被委派几次 */
     private static final int MAX_DELEGATIONS_PER_SPECIALIST = 2;
-
-    /** 计数窗口：超过这个时长视为新一轮编排 */
-    private static final long WINDOW_MILLIS = 60_000L;
 
     private final AgentLoop agentLoop;
     private final SpecialistRegistry registry;
     private final AgentMetrics metrics;
 
     /**
-     * 委派计数按执行线程保存：Supervisor 的整轮编排跑在同一线程上。
-     * 用「时间窗口」而不是「显式重置」，是为了不引入跨类耦合
-     * （否则需要编排器在每轮开始时回调重置，而 ThreadLocal 又会被 Tomcat 线程复用）。
+     * 本轮编排的委派计数：专家名 → 已委派次数。
+     *
+     * <p><b>2026-11-13 修正（原实现跨请求残留）</b>：上一版用
+     * {@code ThreadLocal<Map<String, long[]>>} + 60 秒时间窗口，注释里明明写着
+     * 「Tomcat 线程会被复用」，解法却只靠时间窗口，没有按请求隔离。于是：
+     *
+     * <pre>
+     * t=0    请求 A 在 Tomcat 线程 T1 上委派 knowledge 2 次（打满）
+     * t=5s   请求 A 结束，T1 回到池里，但计数还留着 {knowledge: [2, t0]}
+     * t=8s   请求 B 落到同一条 T1 → 8s &lt; 60s，窗口未过期
+     *        → 计数 2 &gt;= 2 → 用户 B 收到「该专家已被委派 2 次，达到上限」
+     * </pre>
+     *
+     * <p>这是 D01 那个 ThreadLocal 坑的另一个变种：之前是「跨线程读不到」，
+     * 现在是「跨请求读到别人的」。<b>用时间近似生命周期，永远会在边界上出错</b> ——
+     * 时间窗口只能猜「上一轮大概结束了没」，猜错就是串号。
+     *
+     * <p>现在改成<b>显式生命周期</b>：编排器在每轮开始时 {@link #beginRun()}，
+     * 结束时 {@link #endRun()}（放在 finally 里）。计数表每轮新建、用完即弃，
+     * 不需要时间窗口，也不需要过期清理 —— 因为它压根不会活过一轮。
+     *
+     * <p>为什么还是 ThreadLocal 而不是 {@code ConcurrentHashMap<会话键, 计数>}：
+     * 一轮编排跑在同一条线程上，ThreadLocal 天然做到「并发请求各算各的」，
+     * 无锁、无容量增长、无淘汰策略。用 Map 按会话键分桶当然也能隔离，
+     * 但那需要自己管过期（否则键无限增长），而这里的生命周期本来就有明确边界。
      */
-    private final ThreadLocal<Map<String, long[]>> delegationWindow =
-            ThreadLocal.withInitial(HashMap::new);
+    private final ThreadLocal<Map<String, Integer>> runCounts = new ThreadLocal<>();
 
     public DelegationTool(AgentLoop agentLoop, SpecialistRegistry registry, AgentMetrics metrics) {
         this.agentLoop = agentLoop;
         this.registry = registry;
         this.metrics = metrics;
+    }
+
+    /**
+     * 开启一轮编排：把计数表重置为空。
+     *
+     * <p>由 {@code MultiAgentOrchestrator} 在每轮开始前调用。**必须与 {@link #endRun()}
+     * 成对出现**（endRun 放 finally），否则线程带着计数回到池里，就是修复前的老问题。
+     */
+    public void beginRun() {
+        runCounts.set(new HashMap<>());
+    }
+
+    /**
+     * 结束一轮编排：清掉计数表。
+     *
+     * <p>用 {@code remove()} 而不是 {@code set(empty)} —— remove 会连带清掉
+     * ThreadLocalMap 里的 entry，长期不用的线程不会留下残留对象。
+     */
+    public void endRun() {
+        runCounts.remove();
+    }
+
+    /**
+     * 取当前轮的计数表。
+     *
+     * <p>如果拿到 null，说明调用方没走 {@code beginRun} —— 正常路径下不可能发生
+     * （单 Agent 模式的工具箱里没有委派工具）。这里兜底建一份临时表而不是抛 NPE，
+     * 但要 warn 出来：<b>这份兜底表不会被 endRun 清理，正是原缺陷的翻版</b>，
+     * 一旦这条日志出现，说明工具箱装配出了问题。
+     */
+    private Map<String, Integer> currentRunCounts() {
+        Map<String, Integer> counts = runCounts.get();
+        if (counts == null) {
+            counts = new HashMap<>();
+            runCounts.set(counts);
+            log.warn("[SUPERVISOR] 委派工具被调用时没有活跃的编排轮次（缺 beginRun），"
+                    + "已退化为线程级临时计数 —— 请检查工具箱装配，这条路径会跨请求残留");
+        }
+        return counts;
     }
 
     @Tool("把任务委派给合适的专家 Agent 处理，返回专家的处理结果。"
@@ -73,23 +130,19 @@ public class DelegationTool {
             return msg;
         }
 
-        // Wave 6 · 委派次数上限（按时间窗口计数）
-        long now = System.currentTimeMillis();
-        Map<String, long[]> windows = delegationWindow.get();
-        long[] window = windows.get(agentName);
-        if (window == null || now - window[1] > WINDOW_MILLIS) {
-            window = new long[]{0L, now};
-            windows.put(agentName, window);
-        }
-        if (window[0] >= MAX_DELEGATIONS_PER_SPECIALIST) {
+        // 委派次数上限（按「轮」计数，见 runCounts 的说明）
+        Map<String, Integer> counts = currentRunCounts();
+        int used = counts.getOrDefault(agentName, 0);
+        if (used >= MAX_DELEGATIONS_PER_SPECIALIST) {
             metrics.degrade("delegation_limit");
-            String msg = "错误：本窗口内「" + agentName + "」已被委派 " + window[0]
+            String msg = "错误：本轮编排内「" + agentName + "」已被委派 " + used
                     + " 次，达到上限（" + MAX_DELEGATIONS_PER_SPECIALIST
                     + "）。请基于已获得的结果作答，或改派其他专家。";
             log.warn("[SUPERVISOR] {}", msg);
             return msg;
         }
-        window[0]++;
+        int attempt = used + 1;
+        counts.put(agentName, attempt);
 
         // Wave 6 · 子 Agent 用**独立记忆键**：任务描述已由 Supervisor 完整给出，
         // 专家不依赖共享的短期对话上下文，独立键反而避免了上下文串味。
@@ -98,8 +151,8 @@ public class DelegationTool {
         // 所有游客共用一份专家记忆（跨用户偏好串号）。
         String specialistKey = "specialist:" + agentName + ":" + (baseKey == null ? "" : baseKey);
 
-        log.info("[SUPERVISOR] 委派 -> {}（{}）第 {} 次：{}",
-                specialist.name(), specialist.title(), window[0], task);
+        log.info("[SUPERVISOR] 委派 -> {}（{}）本轮第 {} 次：{}",
+                specialist.name(), specialist.title(), attempt, task);
 
         AgentLoop.Result result = agentLoop.runWith(
                 specialistKey, specialistKey, task,

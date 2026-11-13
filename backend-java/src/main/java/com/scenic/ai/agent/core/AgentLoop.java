@@ -399,6 +399,27 @@ public class AgentLoop {
      *      正确性由这个撤销协议兜底，而不是靠猜测。
      */
     public Result runStreaming(String sessionId, String memoryKey, String question, StreamSink sink) {
+        return runStreamingWith(sessionId, memoryKey, question, toolbox, baseSystemPrompt, sink);
+    }
+
+    /**
+     * 带工具箱与 system prompt 覆盖的流式版本 —— 与 {@link #runWith} 对称，
+     * 供多 Agent 的 Supervisor 使用（它的工具箱里只有一个委派工具，提示词也不同）。
+     *
+     * <p><b>2026-11-13</b>：新增这个方法之前，流式路径<b>没有</b>覆盖入口，
+     * 于是 {@code ChatServiceImpl.chatStream} 只能调无覆盖版本 ——
+     * 多 Agent 开关对 SSE 完全无效，而且没有任何报错或日志（详见
+     * {@code MultiAgentOrchestrator#orchestrateStreaming} 的说明）。
+     *
+     * <p>实现上刻意让<b>参数名与字段名相同</b>：方法体是从 {@code runStreaming} 原样搬来的，
+     * 里面的 {@code toolbox.specifications()}、{@code toolbox.execute(...)}、
+     * {@code assembleSystem(baseSystemPrompt, ...)} 因此不需要任何改动，
+     * 直接指向参数而不是字段。改名为 {@code agentToolbox}（runWith 就是这么做的）
+     * 虽然更符合「别遮蔽字段」的常规建议，但会让这段 200 行的循环体多出十几处机械替换 ——
+     * 在这种「只加一层参数」的改动里，<b>改得越少，改错的机会越少</b>。
+     */
+    public Result runStreamingWith(String sessionId, String memoryKey, String question,
+                                   AgentToolbox toolbox, String baseSystemPrompt, StreamSink sink) {
         metrics.runStarted();
 
         // 1. 只取长期偏好（缓存的条件 B 需要），先不拼 system —— 理由见 runWith
