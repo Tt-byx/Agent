@@ -14,6 +14,8 @@ import com.scenic.ai.mapper.ConversationMapper;
 import com.scenic.ai.security.CurrentUser;
 import com.scenic.ai.security.IdentityResolver;
 import com.scenic.ai.service.ChatService;
+import com.scenic.ai.service.dispatch.QueryDispatcher;
+import com.scenic.ai.service.dispatch.RouteDecision;
 import com.scenic.ai.util.SentimentAnalyzer;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -38,6 +40,10 @@ public class ChatServiceImpl implements ChatService {
 
     @Autowired
     private MultiAgentOrchestrator multiAgentOrchestrator;
+
+    /** 分层分流：决定这次请求要不要走 Agent 循环（2026-11-14） */
+    @Autowired
+    private QueryDispatcher queryDispatcher;
 
     @Autowired
     private IdentityResolver identityResolver;
@@ -107,12 +113,30 @@ public class ChatServiceImpl implements ChatService {
         userMsg.setSentiment(SentimentAnalyzer.analyze(request.getMessage()));
         chatMessageMapper.insert(userMsg);
 
-        // 3. 交给 Agent：默认单 Agent（ReAct）；开启 agent.multi 后走 Supervisor 编排
+        // 3. 分层分流（2026-11-14）：能确定路径的请求不交给模型决策。
+        //
+        //    规则层只覆盖三条明确路径（寒暄 / 演出时刻 / 纯天气），其余全部兜底给 Agent。
+        //    误判的代价不对称 —— 漏判只是多一次模型调用，错判是「问了复杂问题却收到一句你好」。
+        //    所以 QueryDispatcher 的每条规则都要求多条件同时命中，详见它的类注释。
+        //
         //    Wave 0：隔离键不再信任客户端声明的 visitorId，见 resolveMemoryKey
         String memoryKey = resolveMemoryKey(request);
-        AgentLoop.Result result = multiAgentOrchestrator.isEnabled()
-                ? multiAgentOrchestrator.orchestrate(sessionId, memoryKey, request.getMessage())
-                : agentLoop.run(sessionId, memoryKey, request.getMessage());
+
+        RouteDecision decision = queryDispatcher.decide(request.getMessage());
+
+        AgentLoop.Result result;
+        if (decision.isFastPath()) {
+            result = queryDispatcher.execute(request.getMessage(), decision);
+            // 快路径**必须**写滑窗：否则下一轮「它几点结束」找不到指代对象。
+            // 但**不写答案缓存** —— 寒暄与天气是高频短答案，塞进 pgvector
+            // 会把真正需要缓存的知识型答案挤掉（容量有限）。
+            agentLoop.rememberExternalTurn(sessionId, request.getMessage(), result.answer());
+        } else {
+            // 默认单 Agent（ReAct）；开启 agent.multi 后走 Supervisor 编排
+            result = multiAgentOrchestrator.isEnabled()
+                    ? multiAgentOrchestrator.orchestrate(sessionId, memoryKey, request.getMessage())
+                    : agentLoop.run(sessionId, memoryKey, request.getMessage());
+        }
         log.info("Agent 执行完成：{} 步、{} 次工具调用、收敛={}、终止原因={}",
                 result.stepCount(), result.toolCallCount(), result.converged(), result.stopReason());
 

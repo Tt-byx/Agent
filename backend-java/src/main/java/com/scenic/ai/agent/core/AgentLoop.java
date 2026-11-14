@@ -926,6 +926,30 @@ public class AgentLoop {
     }
 
     /**
+     * 供<b>快路径</b>调用：不经过 Agent 循环产出的答案也要记进滑窗（2026-11-14）。
+     *
+     * <p><b>为什么必须记</b>：{@code rememberTurn} 不只是写 Redis，它还负责
+     * 「窗口溢出 → 触发摘要」。快路径如果跳过这一步，会出现这种断裂：
+     *
+     * <pre>
+     * 用户：今天天气怎么样     （快路径，答完就走）
+     * 用户：那适合去灵山吗     （走 Agent，但滑窗里没有上一轮）
+     *       → 模型不知道「那」指什么，只能反问
+     * </pre>
+     *
+     * <p><b>为什么 syncFallback=false</b>：快路径的全部意义就是快。摘要要调一次模型，
+     * 同步等它跑完等于把省下来的延迟又还回去。异步提交即可 —— 摘要晚几百毫秒没有影响，
+     * 因为它服务的是「下一轮」的上下文，不是本轮的回答。
+     *
+     * <p><b>为什么不直接把 rememberTurn 改 public</b>：它有两个重载，其中一个默认
+     * {@code syncFallback=true}（同步摘要）。对外暴露时选错重载就是一次性能回归，
+     * 所以给一个语义明确、默认参数正确的入口。
+     */
+    public void rememberExternalTurn(String sessionId, String question, String answer) {
+        rememberTurn(sessionId, question, answer, false);
+    }
+
+    /**
      * 把摘要任务提交到后台（D13）。
      *
      * <p>原实现是**同步**调 {@code summarize()}：答案早就生成好了，用户却要等摘要模型跑完才拿到响应；

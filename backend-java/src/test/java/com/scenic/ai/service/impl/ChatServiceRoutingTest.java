@@ -9,6 +9,8 @@ import com.scenic.ai.gateway.resilience.IdempotencyStore;
 import com.scenic.ai.mapper.ChatMessageMapper;
 import com.scenic.ai.mapper.ConversationMapper;
 import com.scenic.ai.security.IdentityResolver;
+import com.scenic.ai.service.dispatch.QueryDispatcher;
+import com.scenic.ai.service.dispatch.RouteDecision;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -48,6 +50,7 @@ class ChatServiceRoutingTest {
 
     @Mock private AgentLoop agentLoop;
     @Mock private MultiAgentOrchestrator orchestrator;
+    @Mock private QueryDispatcher queryDispatcher;
     @Mock private IdentityResolver identityResolver;
     @Mock private IdempotencyStore idempotencyStore;
     @Mock private ConversationMapper conversationMapper;
@@ -71,6 +74,9 @@ class ChatServiceRoutingTest {
         when(conversationMapper.selectOne(any())).thenReturn(existing);
         when(identityResolver.memoryKey(any())).thenReturn(MEMORY_KEY);
         when(chatMessageMapper.insert(any(ChatMessage.class))).thenReturn(1);
+        // 本类只验「多 Agent 开关在两条路径上是否一致」，分流统一判 AGENT，
+        // 让请求走到后面的编排分支。分流规则本身由 QueryDispatcherTest 覆盖。
+        when(queryDispatcher.decide(anyString())).thenReturn(RouteDecision.AGENT);
     }
 
     private static AgentLoop.Result answer() {
@@ -128,5 +134,25 @@ class ChatServiceRoutingTest {
 
         verify(agentLoop).runStreaming(SESSION_ID, MEMORY_KEY, QUESTION, sink);
         verify(orchestrator, never()).orchestrateStreaming(anyString(), anyString(), anyString(), any());
+    }
+
+    // ─────────────────────── 分层分流 ───────────────────────
+
+    @Test
+    @DisplayName("快路径优先于 Agent：不调编排器、不调单 Agent，但必须写滑窗")
+    void fastPathSkipsBothAgentPathsAndRecordsTurn() {
+        when(queryDispatcher.decide(QUESTION)).thenReturn(RouteDecision.DIRECT);
+        when(queryDispatcher.execute(QUESTION, RouteDecision.DIRECT))
+                .thenReturn(new AgentLoop.Result("您好，我是灵山胜境 AI 导览。", List.of(), 0, true, "FAST_DIRECT"));
+        when(orchestrator.isEnabled()).thenReturn(true);   // 即便多 Agent 开着也不该走
+
+        service.chat(request);
+
+        verify(queryDispatcher).execute(QUESTION, RouteDecision.DIRECT);
+        verify(orchestrator, never()).orchestrate(anyString(), anyString(), anyString());
+        verify(agentLoop, never()).run(anyString(), anyString(), anyString());
+
+        // 快路径必须写滑窗：否则下一轮「它几点结束」找不到指代对象
+        verify(agentLoop).rememberExternalTurn(SESSION_ID, QUESTION, "您好，我是灵山胜境 AI 导览。");
     }
 }

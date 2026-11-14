@@ -313,6 +313,13 @@ agent:
   # P9 · 多 Agent 编排（Supervisor）：开启后对话由调度者委派给专家 Agent
   multi:
     enabled: false
+  # 2026-11-14 · 分层分流：能确定路径的请求不交给模型决策
+  #   DIRECT（寒暄）/ FIXED_SHOW_TIME（演出时刻）/ FIXED_WEATHER（纯天气）
+  #   三条快路径之外全部兜底给 Agent（ReAct）。
+  #   关掉它 = 所有请求都走 Agent，行为与改造前完全一致（一键回退）。
+  #   ⚠️ 快路径不写答案缓存（寒暄/天气会挤掉知识型答案），但会写短期记忆滑窗。
+  dispatch:
+    enabled: true
 
 # P8 · 记忆体系
 memory:

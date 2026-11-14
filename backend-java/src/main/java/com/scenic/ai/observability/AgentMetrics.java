@@ -292,6 +292,24 @@ public class AgentMetrics {
         registry.counter("scenic.rate_limit.rejected", "dimension", safeTag(dimension)).increment();
     }
 
+    // ───────────────────── 请求分流（2026-11-14 分层分流） ─────────────────────
+
+    /**
+     * 分层分流的决策分布：DIRECT / FIXED_SHOW_TIME / FIXED_WEATHER / AGENT。
+     *
+     * <p>这是回答「分流到底有没有效果」的第一个数字：如果 AGENT 占比 95%，
+     * 说明规则太窄（漏判多）；如果 DIRECT+FIXED 占比过高，要怀疑规则太宽（错判风险）。
+     * 两个方向都要看，单看「快路径命中数」会掩盖错判。
+     *
+     * <p><b>与 {@link #routeDecision(boolean)} 的区别</b>：那个是「选哪个模型」
+     * （fast/strong），这个是「要不要走 Agent 循环」。两件事发生在不同层，
+     * 指标名刻意用 dispatch 而不是 route，避免混在一起看。
+     */
+    public void routeDispatched(String decision) {
+        registry.counter("scenic.dispatch.decisions",
+                "decision", safeTag(decision)).increment();
+    }
+
     // ───────────────────────── 降级与记忆 ─────────────────────────
 
     /**
