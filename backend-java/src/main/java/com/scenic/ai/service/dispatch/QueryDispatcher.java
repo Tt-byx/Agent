@@ -8,6 +8,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 
 /**
@@ -153,22 +154,57 @@ public class QueryDispatcher {
     }
 
     /**
-     * 执行快路径。调用方必须先 {@link #decide} 且 {@link RouteDecision#isFastPath()} 为真。
+     * 执行快路径。返回 {@link Optional#empty()} 表示「这次快路径没成，请回落 Agent」。
      *
-     * <p>返回的 {@code stopReason} 是 {@code FAST_*} 前缀，与 Agent 的
-     * {@code CONVERGED / MODEL_ERROR / TIMEOUT / MAX_STEPS / CACHE_HIT} 并列。
-     * 下游（落库判断、指标）靠这个前缀区分「没经过模型」的答案 ——
-     * 将来若要给快路径加失败重试，也必须先认这个前缀。
+     * <p><b>为什么返回 Optional 而不是直接抛</b>：快路径是<b>优化</b>，不是<b>依赖</b>。
+     * 它失败时系统的行为应该等价于「没有这层优化」，而不是新增一个失败点。
+     * Agent 路径本来就有完整的兜底（工具失败转成文本回灌给模型，模型自己换策略或如实说明）；
+     * 快路径如果让异常穿透到 ChatServiceImpl，用户收到的就是 500 —— 一个原本不存在的故障。
+     *
+     * <p><b>注意这里的分层</b>：
+     * <ul>
+     *   <li>{@code decision} 不是快路径 → 抛 {@link IllegalArgumentException}，
+     *       <b>不</b>被下面的 catch 吞掉。那是调用方的编程错误，静默回落会把 bug 藏起来；</li>
+     *   <li>工具抛异常、或返回空答案 → 记 {@code dispatch_fast_path} 降级、返回 empty，
+     *       由调用方回落到 Agent。</li>
+     * </ul>
+     *
+     * <p>现状说明：目前三条快路径用到的两个工具里，{@code queryWeather} 内部已经
+     * try/catch 了整个 HTTP 调用（失败返回文本），{@code getNextShowTime} 只查常量表。
+     * 也就是说这层兜底<b>现在不会被触发</b> —— 它是防御性的，防的是「以后有人给工具加了
+     * 远程调用或新的解析逻辑」。把它写在这里的成本是三行，不写的代价是某天线上多一个 500。
      */
-    public AgentLoop.Result execute(String question, RouteDecision decision) {
-        String answer = switch (decision) {
-            case DIRECT -> DIRECT_REPLY;
-            case FIXED_SHOW_TIME -> scenicTools.getNextShowTime(extractShow(question));
-            case FIXED_WEATHER -> scenicTools.queryWeather(extractCity(question));
-            case AGENT -> throw new IllegalArgumentException("AGENT 路径不由此方法执行");
-        };
-        log.info("[DISPATCH] 快路径命中 {}，跳过 Agent 循环", decision);
-        return new AgentLoop.Result(answer, List.of(), 0, true, "FAST_" + decision.name());
+    public Optional<AgentLoop.Result> execute(String question, RouteDecision decision) {
+        if (!decision.isFastPath()) {
+            // 编程错误，不是运行时故障 —— 不能被 catch 吞成「回落 Agent」
+            throw new IllegalArgumentException("AGENT 路径不由此方法执行");
+        }
+
+        try {
+            String answer = switch (decision) {
+                case DIRECT -> DIRECT_REPLY;
+                case FIXED_SHOW_TIME -> scenicTools.getNextShowTime(extractShow(question));
+                case FIXED_WEATHER -> scenicTools.queryWeather(extractCity(question));
+                // 上面 isFastPath 已拦住，走到这里说明枚举新增了快路径但忘了加分支
+                case AGENT -> throw new IllegalStateException("unreachable");
+            };
+
+            // 空答案同样是「这次快路径没成」：把空字符串发给用户，比走一次 Agent 更糟
+            if (answer == null || answer.isBlank()) {
+                metrics.degrade("dispatch_fast_path");
+                log.warn("[DISPATCH] 快路径 {} 返回空答案，回落 Agent", decision);
+                return Optional.empty();
+            }
+
+            log.info("[DISPATCH] 快路径命中 {}，跳过 Agent 循环", decision);
+            return Optional.of(new AgentLoop.Result(answer, List.of(), 0, true, "FAST_" + decision.name()));
+
+        } catch (Exception e) {
+            // 只 catch 工具与抽取逻辑的运行时故障；编程错误已经在上面拦掉了
+            metrics.degrade("dispatch_fast_path");
+            log.warn("[DISPATCH] 快路径 {} 执行失败，回落 Agent：{}", decision, e.getMessage(), e);
+            return Optional.empty();
+        }
     }
 
     // ─────────────────────────── 规则实现 ───────────────────────────

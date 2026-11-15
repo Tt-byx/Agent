@@ -124,15 +124,24 @@ public class ChatServiceImpl implements ChatService {
 
         RouteDecision decision = queryDispatcher.decide(request.getMessage());
 
+        // 快路径失败（工具抛异常 / 返回空答案）时 execute 返回 empty，这里**回落到 Agent**。
+        // 快路径是**优化**不是**依赖**：它整体失效时，行为等价于「没有这层优化」，
+        // 而不是在系统里多出一个 500。
+        AgentLoop.Result fast = decision.isFastPath()
+                ? queryDispatcher.execute(request.getMessage(), decision).orElse(null)
+                : null;
+
         AgentLoop.Result result;
-        if (decision.isFastPath()) {
-            result = queryDispatcher.execute(request.getMessage(), decision);
+        if (fast != null) {
+            result = fast;
             // 快路径**必须**写滑窗：否则下一轮「它几点结束」找不到指代对象。
             // 但**不写答案缓存** —— 寒暄与天气是高频短答案，塞进 pgvector
             // 会把真正需要缓存的知识型答案挤掉（容量有限）。
             agentLoop.rememberExternalTurn(sessionId, request.getMessage(), result.answer());
         } else {
-            // 默认单 Agent（ReAct）；开启 agent.multi 后走 Supervisor 编排
+            // 默认单 Agent（ReAct）；开启 agent.multi 后走 Supervisor 编排。
+            // 走这条分支的可能是「分流判了 AGENT」，也可能是「快路径没成」——
+            // 两种情况对用户是同一件事，所以不需要分开处理。
             result = multiAgentOrchestrator.isEnabled()
                     ? multiAgentOrchestrator.orchestrate(sessionId, memoryKey, request.getMessage())
                     : agentLoop.run(sessionId, memoryKey, request.getMessage());

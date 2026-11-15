@@ -22,6 +22,7 @@ import org.mockito.junit.jupiter.MockitoSettings;
 import org.mockito.quality.Strictness;
 
 import java.util.List;
+import java.util.Optional;
 
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -143,7 +144,8 @@ class ChatServiceRoutingTest {
     void fastPathSkipsBothAgentPathsAndRecordsTurn() {
         when(queryDispatcher.decide(QUESTION)).thenReturn(RouteDecision.DIRECT);
         when(queryDispatcher.execute(QUESTION, RouteDecision.DIRECT))
-                .thenReturn(new AgentLoop.Result("您好，我是灵山胜境 AI 导览。", List.of(), 0, true, "FAST_DIRECT"));
+                .thenReturn(Optional.of(new AgentLoop.Result(
+                        "您好，我是灵山胜境 AI 导览。", List.of(), 0, true, "FAST_DIRECT")));
         when(orchestrator.isEnabled()).thenReturn(true);   // 即便多 Agent 开着也不该走
 
         service.chat(request);
@@ -154,5 +156,21 @@ class ChatServiceRoutingTest {
 
         // 快路径必须写滑窗：否则下一轮「它几点结束」找不到指代对象
         verify(agentLoop).rememberExternalTurn(SESSION_ID, QUESTION, "您好，我是灵山胜境 AI 导览。");
+    }
+
+    @Test
+    @DisplayName("★ 快路径执行失败 → 回落到 Agent，用户不会收到 500")
+    void fastPathFailureFallsBackToAgent() {
+        when(queryDispatcher.decide(QUESTION)).thenReturn(RouteDecision.FIXED_WEATHER);
+        // 工具挂了：execute 返回 empty，而不是抛异常
+        when(queryDispatcher.execute(QUESTION, RouteDecision.FIXED_WEATHER))
+                .thenReturn(Optional.empty());
+        when(agentLoop.run(anyString(), anyString(), anyString())).thenReturn(answer());
+
+        service.chat(request);
+
+        verify(agentLoop).run(SESSION_ID, MEMORY_KEY, QUESTION);
+        // 没成功的快路径不该写滑窗（Agent 自己会写，否则同一轮会被记两次）
+        verify(agentLoop, never()).rememberExternalTurn(anyString(), anyString(), anyString());
     }
 }

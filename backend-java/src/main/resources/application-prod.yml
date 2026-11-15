@@ -49,6 +49,14 @@ agent:
   debug-tools:
     enabled: false
   max-steps: 6
+  # 2026-11-15 · 分层分流：生产**显式**打开，不依赖 @Value 的代码默认值。
+  # 依赖默认值的坏处是「看代码才知道生产是什么行为」，而这里一行就能说清。
+  #
+  # 打开它不会引入新的失败点：快路径执行失败（工具异常 / 空答案）会返回 empty，
+  # 由 ChatServiceImpl 回落到 Agent —— 行为等价于「没有这层优化」。
+  # 临时关闭：改这里，或 --agent.dispatch.enabled=false，不需要发版逻辑。
+  dispatch:
+    enabled: true
   # 2026-11-09：与开发环境统一为 10000 token。
   # 原来这里是 max-chars: 5000（比开发更紧，为了省 token 成本），
   # 但端到端验证时 prod profile 生效，收紧后看不真实的历史轮次。

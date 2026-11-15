@@ -63,3 +63,26 @@ PYTHONIOENCODING=utf-8 python verify_dispatch.py
 
 去看 `QueryDispatcher` 里对应的常量（`SHOW_ENTITY` / `WEATHER_JUDGE` / `MULTI_INTENT`），
 把它们收窄，然后补一条样本到 `QueryDispatcherTest.samples()` 里锁住。
+
+## 有一条这里验不了：快路径失败后回落 Agent
+
+`execute` 返回 `Optional`，失败（工具抛异常 / 返回空答案）时给 `empty`，
+由 `ChatServiceImpl` 回落到 Agent。这条路径**没法在这个脚本里构造**：
+
+- `queryWeather` 内部已经 try/catch 了整个 HTTP 调用，失败返回文本而不是抛；
+- `getNextShowTime` 只查常量表，不会抛；
+- 想人为制造失败只能改代码或断网，那验的就不是生产行为了。
+
+它由单测覆盖（`QueryDispatcherTest.toolFailureReturnsEmpty` /
+`blankAnswerReturnsEmpty` / `failureIsMeasured`），并且做过证伪：
+把 catch 收窄成只捕 `IllegalArgumentException`，这两个用例立刻变红。
+
+线上观察它靠这一个指标：
+
+```
+scenic_degrade_total{type="dispatch_fast_path"}
+```
+
+长期为 0 是好事；一旦有峰值，说明工具侧不稳定或规则抽错了参数
+（例如抽到一个不存在的演出名）。
+

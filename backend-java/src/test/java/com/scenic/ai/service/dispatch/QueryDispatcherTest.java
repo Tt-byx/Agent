@@ -13,6 +13,7 @@ import org.junit.jupiter.params.provider.MethodSource;
 
 import java.lang.reflect.Field;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Stream;
 
@@ -38,12 +39,21 @@ import static org.mockito.Mockito.when;
 class QueryDispatcherTest {
 
     private ScenicTools scenicTools;
+    private SimpleMeterRegistry meterRegistry;
     private QueryDispatcher dispatcher;
 
     @BeforeEach
     void setUp() {
         scenicTools = mock(ScenicTools.class);
-        dispatcher = new QueryDispatcher(scenicTools, new AgentMetrics(new SimpleMeterRegistry()), true);
+        meterRegistry = new SimpleMeterRegistry();
+        dispatcher = new QueryDispatcher(scenicTools, new AgentMetrics(meterRegistry), true);
+    }
+
+    /** 读降级指标的计数：快路径失败必须可见，否则线上分不清「规则错」还是「工具挂」 */
+    private double degradeCount(String type) {
+        io.micrometer.core.instrument.Counter counter =
+                meterRegistry.find("scenic.degrade").tag("type", type).counter();
+        return counter == null ? 0 : counter.count();
     }
 
     /** 30 条样本：问题 → 期望决策 */
@@ -130,7 +140,7 @@ class QueryDispatcherTest {
     @Test
     @DisplayName("DIRECT 返回固定话术，stopReason 带 FAST_ 前缀")
     void executesDirect() {
-        AgentLoop.Result result = dispatcher.execute("你好", RouteDecision.DIRECT);
+        AgentLoop.Result result = dispatcher.execute("你好", RouteDecision.DIRECT).orElseThrow();
 
         assertTrue(result.answer().contains("灵山胜境"));
         assertEquals(0, result.stepCount());
@@ -142,7 +152,8 @@ class QueryDispatcherTest {
     void executesWeatherWithCity() {
         when(scenicTools.queryWeather("杭州")).thenReturn("杭州当前天气：晴，气温 12.0℃");
 
-        AgentLoop.Result result = dispatcher.execute("杭州天气", RouteDecision.FIXED_WEATHER);
+        AgentLoop.Result result = dispatcher.execute("杭州天气", RouteDecision.FIXED_WEATHER)
+                .orElseThrow();
 
         assertEquals("杭州当前天气：晴，气温 12.0℃", result.answer());
         assertEquals("FAST_FIXED_WEATHER", result.stopReason());
@@ -153,10 +164,10 @@ class QueryDispatcherTest {
     void executesWeatherWithDefaultCity() {
         when(scenicTools.queryWeather("无锡")).thenReturn("无锡当前天气：多云");
 
-        dispatcher.execute("今天天气怎么样", RouteDecision.FIXED_WEATHER);
+        AgentLoop.Result result = dispatcher.execute("今天天气怎么样", RouteDecision.FIXED_WEATHER)
+                .orElseThrow();
 
-        assertEquals("无锡当前天气：多云", dispatcher.execute("今天天气怎么样",
-                RouteDecision.FIXED_WEATHER).answer());
+        assertEquals("无锡当前天气：多云", result.answer());
     }
 
     @Test
@@ -166,17 +177,63 @@ class QueryDispatcherTest {
         when(scenicTools.getNextShowTime("九龙灌浴")).thenReturn("九龙灌浴 下一场 15:00");
 
         assertEquals("吉祥颂 下一场 14:00",
-                dispatcher.execute("吉祥颂什么时候演", RouteDecision.FIXED_SHOW_TIME).answer());
+                dispatcher.execute("吉祥颂什么时候演", RouteDecision.FIXED_SHOW_TIME)
+                        .orElseThrow().answer());
         // 「演出几点」没点名 —— 兜底场次最多的那个
         assertEquals("九龙灌浴 下一场 15:00",
-                dispatcher.execute("演出几点", RouteDecision.FIXED_SHOW_TIME).answer());
+                dispatcher.execute("演出几点", RouteDecision.FIXED_SHOW_TIME)
+                        .orElseThrow().answer());
     }
 
     @Test
-    @DisplayName("AGENT 决策不允许走 execute")
+    @DisplayName("AGENT 决策不允许走 execute（编程错误，不能被 catch 吞成回落）")
     void executeRejectsAgent() {
         assertThrows(IllegalArgumentException.class,
                 () -> dispatcher.execute("灵山大佛有多高", RouteDecision.AGENT));
+    }
+
+    // ─────────────────── 快路径失败：必须回落，不能变成 500 ───────────────────
+
+    @Test
+    @DisplayName("工具抛异常时返回 empty，异常不穿透到调用方")
+    void toolFailureReturnsEmpty() {
+        when(scenicTools.queryWeather("无锡"))
+                .thenThrow(new IllegalStateException("天气接口 503"));
+
+        Optional<AgentLoop.Result> result =
+                dispatcher.execute("无锡天气", RouteDecision.FIXED_WEATHER);
+
+        assertTrue(result.isEmpty(),
+                "快路径是优化不是依赖：失败必须交回调用方回落 Agent，而不是抛出去变成 500");
+    }
+
+    @Test
+    @DisplayName("工具返回空答案时同样回落（把空字符串发给用户比走一次 Agent 更糟）")
+    void blankAnswerReturnsEmpty() {
+        when(scenicTools.getNextShowTime("九龙灌浴")).thenReturn("   ");
+
+        assertTrue(dispatcher.execute("九龙灌浴几点", RouteDecision.FIXED_SHOW_TIME).isEmpty());
+    }
+
+    @Test
+    @DisplayName("失败会打 dispatch_fast_path 降级指标")
+    void failureIsMeasured() {
+        when(scenicTools.queryWeather("无锡")).thenThrow(new RuntimeException("boom"));
+
+        dispatcher.execute("无锡天气", RouteDecision.FIXED_WEATHER);
+
+        assertTrue(degradeCount("dispatch_fast_path") > 0,
+                "降级必须可见，否则线上分不清「规则判错了」和「工具挂了」");
+    }
+
+    @Test
+    @DisplayName("成功路径不打降级指标（否则告警会被噪声淹没）")
+    void successDoesNotDegrade() {
+        when(scenicTools.queryWeather("无锡")).thenReturn("无锡当前天气：多云");
+
+        dispatcher.execute("无锡天气", RouteDecision.FIXED_WEATHER);
+
+        assertEquals(0.0, degradeCount("dispatch_fast_path"), 0.0);
     }
 
     // ─────────────────────── 开关 ───────────────────────

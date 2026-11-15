@@ -315,7 +315,12 @@ public class AgentMetrics {
     /**
      * Wave 1 · 降级打点：记录「优雅降级」发生的次数，让静默兜底变得可观测。
      * type：cache / memory / retrieval / rerank / tool / model / model_all_failed
-     *       / ingest_write / ingest_cleanup
+     *       / ingest_write / ingest_cleanup / delegation_limit / dispatch_fast_path
+     *
+     * <p>{@code dispatch_fast_path}（2026-11-15）：分层分流的快路径执行失败、回落到 Agent。
+     * 这条计数长期为 0 是好事；一旦出现峰值，说明工具侧不稳定，或者规则抽错了参数
+     * （例如抽到一个不存在的演出名）。它和 {@code tool} 要分开看 ——
+     * 后者是 Agent 循环里的工具失败，前者是「优化层没成」。
      */
     public void degrade(String type) {
         registry.counter("scenic.degrade", "type", type).increment();
