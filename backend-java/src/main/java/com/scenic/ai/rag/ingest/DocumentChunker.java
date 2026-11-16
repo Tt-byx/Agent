@@ -129,9 +129,29 @@ public class DocumentChunker {
             }
 
             if (sentence.length() > chunkSize) {
-                // 单句仍然超长：按字数硬切
-                int step = Math.max(chunkSize - overlap, 1);
-                for (int i = 0; i < sentence.length(); i += step) {
+                // 单句仍然超长：按字数硬切。
+                //
+                // 2026-11-16 修复：step 用 chunkSize，**不**减去 overlap。
+                //
+                // 原实现用 chunkSize - overlap（350），硬切片之间天然带 50 字重叠；
+                // 但主流程第 ③ 步又给每块拼上「上一块末尾 50 字」——
+                // 硬切产生的第 2 片及之后，开头会连着出现两遍同样的 50 字：
+                //
+                //   块2 = 原句[350,400) + 原句[350,750)
+                //         └── 同一个 50 字片段，在同一个块里出现两次 ──┘
+                //
+                // 后果有两个：① embedding 把这段内容重复加权；
+                // ② 块长从 400 涨到 450，索引体积多 12.5%。
+                //
+                // 为什么选择「这里不加重叠」而不是「硬切后跳过第 ③ 步」：
+                // 后者要给 List<String> 额外带一份「这片是硬切来的」标记，
+                // 主流程与合并阶段都得认这个标记；而重叠本该只有**一个**负责人 ——
+                // 第 ③ 步对普通块和硬切片一视同仁，规则只有一条，读代码的人不用记例外。
+                //
+                // 触发条件比「中文长句」宽：SENTENCE_SPLIT 只认 。！？；与换行，
+                // 英文段落一个句号都不认，整段就是一个「句子」——
+                // 一段 500 词的英文必然走到这里。
+                for (int i = 0; i < sentence.length(); i += chunkSize) {
                     out.add(sentence.substring(i, Math.min(i + chunkSize, sentence.length())));
                 }
                 current.setLength(0);
