@@ -1,11 +1,13 @@
 package com.scenic.ai.rag.ingest;
 
+import com.scenic.ai.exception.ApiException;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * 切分器单元测试 —— 不依赖任何外部服务，可在 pgvector / embedding 未就绪时独立验证。
@@ -64,12 +66,24 @@ class DocumentChunkerTest {
     }
 
     @Test
-    void textIsTruncatedWhenExceedingMaxChunksBudget() {
-        DocumentChunker limited = new DocumentChunker(5, 0, 2); // 预算 = 10 字符
+    @DisplayName("★ 回归：超过单篇上限时明确拒绝，而不是静默截断")
+    void oversizedTextIsRejectedNotTruncated() {
+        DocumentChunker limited = new DocumentChunker(5, 0, 2);   // 上限 = 5×2 = 10 字符
 
-        List<DocumentChunker.Chunk> chunks = limited.chunk("甲".repeat(100));
+        // 修复前：截断到 10 字后正常返回 2 个块，调用方看不出任何异常 ——
+        // 知识库只进了前 10%，而导入结果「成功」。
+        assertThatThrownBy(() -> limited.chunk("甲".repeat(100)))
+                .isInstanceOf(ApiException.class)
+                .hasMessageContaining("100")
+                .hasMessageContaining("10");
+    }
 
-        assertThat(chunks).hasSizeLessThanOrEqualTo(2);
+    @Test
+    @DisplayName("恰好等于上限时正常处理（边界不能被误杀）")
+    void textExactlyAtLimitIsAccepted() {
+        DocumentChunker limited = new DocumentChunker(5, 0, 2);   // 上限 10 字符
+
+        assertThat(limited.chunk("甲".repeat(10))).isNotEmpty();
     }
 
     // ─────────────────── 硬切的重叠只能加一次（2026-11-16） ───────────────────

@@ -1,5 +1,6 @@
 package com.scenic.ai.controller;
 
+import com.scenic.ai.exception.ApiException;
 import com.scenic.ai.exception.RedisShortCircuitException;
 import com.scenic.ai.dto.Result;
 import com.scenic.ai.gateway.cache.RagIndexVersion;
@@ -93,6 +94,10 @@ public class RagAdminController {
                     title != null ? title : file.getFileName().toString(),
                     file, type);
             return Result.success(result);
+        } catch (ApiException e) {
+            // 「文档过长」这类是**调用方**的问题（4xx），不是服务端故障（5xx）。
+            // 裹成 500 的代价是：告警会响、排查会从「服务挂了」开始查，方向完全错。
+            throw e;
         } catch (Exception e) {
             RedisShortCircuitException.rethrowIf(e);   // 短路必须冒泡，不能被降级逻辑吞掉
             log.error("导入失败: {}", path, e);

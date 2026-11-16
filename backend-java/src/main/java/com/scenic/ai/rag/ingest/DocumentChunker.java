@@ -1,5 +1,6 @@
 package com.scenic.ai.rag.ingest;
 
+import com.scenic.ai.exception.ApiException;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
@@ -42,6 +43,12 @@ public class DocumentChunker {
     /** 切片结果 */
     public record Chunk(String text, int index) {}
 
+    /**
+     * 把原文切成若干块。
+     *
+     * @param rawText 原始文本；null / 空白返回空列表
+     * @throws ApiException 400 —— 文本超过单篇上限（{@code maxChunks × chunkSize}）
+     */
     public List<Chunk> chunk(String rawText) {
         if (rawText == null || rawText.isBlank()) {
             return List.of();
@@ -49,11 +56,29 @@ public class DocumentChunker {
 
         String text = rawText.strip();
 
-        // 防止超大文件产生过多 chunk
+        // 单篇文档的硬上限。
+        //
+        // 2026-11-16 修复：原实现是 `text = text.substring(0, maxTextLen)` —— 静默截断。
+        // 后果不是「少导一点」，而是「知识库缺了一半内容，而导入结果看起来完全成功」：
+        //   · 调用方拿到 chunkCount / textLength，看不出任何异常；
+        //   · 之后检索不到后半部分的内容，没人会想到是导入时被裁掉了；
+        //   · 日志里只有一条 warn，滚过去就没了。
+        //
+        // 这里改成**拒绝**而不是截断，理由是：
+        //   maxChunks 的作用是「别让一篇文档把内存和 embedding 配额打爆」，
+        //   而这个保护本来就应该通过「拒绝进入」实现，而不是「悄悄少做一半」。
+        //   入库是低频、有人操作的链路（admin 接口 / 批量 reindex），
+        //   失败可以被看见、被处理；残缺却成功的数据不行。
+        //
+        // 真的需要导入超长文档时，调大 rag.max-chunks-per-doc 或先在外部拆分 ——
+        // 错误消息里写明了这两个出路。
         int maxTextLen = maxChunks * chunkSize;
         if (text.length() > maxTextLen) {
-            log.warn("文本过长（{} 字符），截断至 {} 字符", text.length(), maxTextLen);
-            text = text.substring(0, maxTextLen);
+            throw ApiException.badRequest(String.format(
+                    "文档过长：%d 字符，超过单篇上限 %d 字符"
+                            + "（rag.max-chunks-per-doc=%d × rag.chunk-size=%d）。"
+                            + "请拆分后再导入，或调大这两个配置。",
+                    text.length(), maxTextLen, maxChunks, chunkSize));
         }
 
         List<String> rawChunks = new ArrayList<>();
