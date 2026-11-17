@@ -117,9 +117,27 @@ public class HybridRetriever {
      * @param injected  真正拼进去的块（预算内、内容完整）
      * @param retrieved 检索一共返回了几条（injected 可能因为预算少于它）
      * @param tokens    注入文本的 token 数（2026-11-09 新增，让线上日志能报 token 而不是字符）
+     * @param rerankApplied 本次的 {@code score} 是否来自 rerank
+     *
+     * <p><b>为什么必须带这个标记</b>（2026-11-17）：三种情况下 {@code score} 的量纲完全不同 ——
+     * <ul>
+     *   <li>rerank 成功 → {@code relevance_score}，0~1，可跨查询比较；</li>
+     *   <li>hybrid（RRF 融合）→ {@code Σ 1/(60+rank)}，最大约 0.033，只是排名的函数；</li>
+     *   <li>rerank 失败回退 → 向量分 / BM25 分，两路量纲还不一样。</li>
+     * </ul>
+     * 上层若不加区分地按「score &lt; 0.35 判为不相关」，在 RRF 下会 100% 命中 ——
+     * 所有检索都被判成低置信度，知识库直接失效。所以判断必须以此标记为前提。
      */
     public record PromptContext(String text, List<RagRetriever.RetrievedChunk> injected,
-                                int retrieved, int tokens) {}
+                                int retrieved, int tokens, boolean rerankApplied) {}
+
+    /**
+     * 检索结果 + 分数来源。
+     *
+     * <p>{@code rerankApplied=false} 时，{@code chunks} 里的 score 来自向量路 / BM25 / RRF，
+     * 量纲不可比，不能用来做相关性判断 —— 调用方应把它当「没有分数信息」处理。
+     */
+    public record RetrievalOutcome(List<RagRetriever.RetrievedChunk> chunks, boolean rerankApplied) {}
 
     /** 按配置的默认模式构建提示词上下文 */
     public PromptContext buildPromptContext(String query) {
@@ -135,10 +153,11 @@ public class HybridRetriever {
      * 现在两边都走这里，指标算在「模型看到的内容」上，口径不会再漂。
      */
     public PromptContext buildPromptContext(String query, Mode mode) {
-        List<RagRetriever.RetrievedChunk> chunks = retrieve(query, mode);
+        RetrievalOutcome outcome = retrieveWithMeta(query, mode);
         List<RagRetriever.RetrievedChunk> injected = new ArrayList<>();
-        String text = toContext(chunks, maxContextTokens, injected);
-        return new PromptContext(text, injected, chunks.size(), tokenCounter.count(text));
+        String text = toContext(outcome.chunks(), maxContextTokens, injected);
+        return new PromptContext(text, injected, outcome.chunks().size(),
+                tokenCounter.count(text), outcome.rerankApplied());
     }
 
 
@@ -154,8 +173,18 @@ public class HybridRetriever {
     }
 
     public List<RagRetriever.RetrievedChunk> retrieve(String query, Mode mode) {
+        return retrieveWithMeta(query, mode).chunks();
+    }
+
+    /**
+     * 同 {@link #retrieve}，但额外告诉调用方「这些 score 是不是 rerank 分」。
+     *
+     * <p>只有 {@code rerankApplied=true} 时，score 才可以按绝对值判断相关性 ——
+     * 理由见 {@link PromptContext#rerankApplied()}。
+     */
+    public RetrievalOutcome retrieveWithMeta(String query, Mode mode) {
         if (mode == Mode.VECTOR) {
-            return vectorRetriever.retrieve(query);
+            return new RetrievalOutcome(vectorRetriever.retrieve(query), false);
         }
 
         // 1. 向量路（取候选池，先不设阈值）
@@ -193,7 +222,8 @@ public class HybridRetriever {
         log.info("混合检索：向量 {} 条 + BM25 {} 条 → RRF 融合 {} 条", vectorHits.size(), lexicalHits.size(), merged.size());
 
         if (mode == Mode.HYBRID) {
-            return merged.stream().limit(topK).toList();
+            // RRF 分是 Σ 1/(60+rank)，最大约 0.033 —— 只是排名的函数，不能当相关性用
+            return new RetrievalOutcome(merged.stream().limit(topK).toList(), false);
         }
 
         // 4. rerank（失败自动回退到融合结果）
@@ -202,7 +232,8 @@ public class HybridRetriever {
         List<Reranker.Ranked> ranked = reranker.rerank(query, documents);
 
         if (ranked.isEmpty()) {
-            return pool.stream().limit(topK).toList();
+            // rerank 挂了，回退到融合结果 —— 此时 score 是向量 / BM25 原始分，量纲不可比
+            return new RetrievalOutcome(pool.stream().limit(topK).toList(), false);
         }
 
         List<RagRetriever.RetrievedChunk> result = new ArrayList<>();
@@ -216,7 +247,8 @@ public class HybridRetriever {
                 break;
             }
         }
-        return result;
+        // score = rerank 的 relevance_score，0~1，可以按绝对值判断相关性
+        return new RetrievalOutcome(result, true);
     }
 
     /**

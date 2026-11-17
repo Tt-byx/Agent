@@ -27,7 +27,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  */
 class RagEvalDatasetTest {
 
-    private final RagEvalRunner runner = new RagEvalRunner(null, null);
+    private final RagEvalRunner runner = new RagEvalRunner(null, null, null);
 
     @Test
     @DisplayName("评测集能被完整加载，且每道题都有问题和期望事实")

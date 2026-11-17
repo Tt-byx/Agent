@@ -239,6 +239,22 @@ public class AgentMetrics {
         registry.summary("scenic.rag.retrieved_chunks", "unit", "chunks").record(retrieved);
     }
 
+    /**
+     * 2026-11-17 · 低置信度拒答：检索到了东西，但都不可信，于是不给模型。
+     *
+     * <p>这是「拒答能力」唯一的线上信号。它和 {@code scenic.rag.retrieved_chunks=0}
+     * （一条都没检索到）是两种不同的情况，要分开看：
+     * <ul>
+     *   <li>检索为 0 → 知识库里真的没有；</li>
+     *   <li>检索有、但被判低置信度 → 有相似的字面内容，但语义不相关。
+     *       这个数异常高，说明 top-k / 阈值 / 切片质量有问题，不是「用户问得太偏」。</li>
+     * </ul>
+     * 与 {@code scenic.rag.injected_chunks} 一起算，就是拒答率。
+     */
+    public void ragLowConfidence() {
+        registry.counter("scenic.rag.low_confidence").increment();
+    }
+
     // ───────────────────────── HTTP / 请求级 ─────────────────────────
 
     /**

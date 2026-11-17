@@ -232,6 +232,20 @@ public class RagAdminController {
     }
 
     /**
+     * 2026-11-17 · 拒答能力评测。
+     *
+     * <p>与 {@link #eval()} 互补：那套 107 题全部有答案，只测「该答的答对没有」；
+     * 这个测「不该答的有没有如实说不知道」，并同时检查误杀率 ——
+     * 两个数必须一起看，否则把阈值调到 0.9 就能刷出 100% 拒答率。
+     *
+     * <p>要跑 22 + 107 次检索（含 rerank），约两三分钟。
+     */
+    @PostMapping("/eval-negative")
+    public Result<?> evalNegative() {
+        return Result.success(evalRunner.negativeReport());
+    }
+
+    /**
      * Wave 6 · 对抗样本检验：用「语义相近但答案不同」的问题对，
      * 验证语义缓存的相似度阈值是否安全（会不会把 A 的答案给 B）。
      */

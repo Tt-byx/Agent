@@ -3,6 +3,7 @@ package com.scenic.ai.rag.eval;
 import com.scenic.ai.exception.RedisShortCircuitException;
 import com.scenic.ai.rag.retrieve.HybridRetriever;
 import com.scenic.ai.rag.retrieve.RagRetriever;
+import com.scenic.ai.rag.retrieve.RetrievalConfidence;
 import dev.langchain4j.data.embedding.Embedding;
 import dev.langchain4j.model.embedding.EmbeddingModel;
 import lombok.extern.slf4j.Slf4j;
@@ -36,6 +37,8 @@ import java.util.Map;
 public class RagEvalRunner {
 
     private static final String DATASET = "rag/eval-dataset.tsv";
+    /** 负样本集：知识库外的问题，期望行为是「如实说查不到」而不是硬凑 */
+    private static final String NEGATIVE_DATASET = "rag/eval-negative.tsv";
     private static final int K = 5;
 
     /**
@@ -54,10 +57,13 @@ public class RagEvalRunner {
 
     private final HybridRetriever hybridRetriever;
     private final EmbeddingModel embeddingModel;
+    private final RetrievalConfidence confidence;
 
-    public RagEvalRunner(HybridRetriever hybridRetriever, EmbeddingModel embeddingModel) {
+    public RagEvalRunner(HybridRetriever hybridRetriever, EmbeddingModel embeddingModel,
+                         RetrievalConfidence confidence) {
         this.hybridRetriever = hybridRetriever;
         this.embeddingModel = embeddingModel;
+        this.confidence = confidence;
     }
 
     public record Item(int no, String question, String expectedFact, String category) {}
@@ -98,8 +104,22 @@ public class RagEvalRunner {
                          List<Detail> details) {}
 
     public List<Item> loadDataset() {
+        return loadDataset(DATASET);
+    }
+
+    /**
+     * 负样本集：每行「问题 \t 拒答 \t 分类」。
+     *
+     * <p>第二列固定写「拒答」，只用来占位 —— {@link Item#expectedFact()} 在这里没有意义，
+     * 因为它不是「答案里该出现什么」；真正的判分看 {@link RetrievalConfidence} 的判定。
+     */
+    public List<Item> loadNegativeDataset() {
+        return loadDataset(NEGATIVE_DATASET);
+    }
+
+    private List<Item> loadDataset(String path) {
         List<Item> items = new ArrayList<>();
-        ClassPathResource resource = new ClassPathResource(DATASET);
+        ClassPathResource resource = new ClassPathResource(path);
         try (BufferedReader reader = new BufferedReader(
                 new InputStreamReader(resource.getInputStream(), StandardCharsets.UTF_8))) {
 
@@ -124,7 +144,7 @@ public class RagEvalRunner {
             }
         } catch (Exception e) {
             RedisShortCircuitException.rethrowIf(e);   // 短路必须冒泡，不能被降级逻辑吞掉
-            log.error("评测集加载失败: {}", e.getMessage());
+            log.error("评测集加载失败（{}）: {}", path, e.getMessage());
         }
         return items;
     }
@@ -283,6 +303,83 @@ public class RagEvalRunner {
         report.put("details", pairs);
         log.info("[ADVERSARIAL] 对抗样本检验：{} 对，风险 {} 对，最大相似度 {}",
                 ADVERSARIAL_PAIRS.size(), risky, round(maxSimilarity));
+        return report;
+    }
+
+    // ───────────────────────── 拒答能力（2026-11-17） ─────────────────────────
+
+    /**
+     * 拒答能力评测：既量「该拒的拒了多少」，也量「不该拒的误杀了多少」。
+     *
+     * <p>为什么两个数必须一起看：只报拒答率，把阈值调到 0.9 就能刷到 100%，
+     * 但知识库里一半的问题会被拒掉。误杀率才是那个「防止为了指标好看而弄坏系统」的约束。
+     *
+     * <p>误杀率的样本用现有 107 题正样本 —— 它们全部有答案，被拒就是误杀。
+     * 代价是这个报表要跑 22 + 107 次检索（含 rerank），约两三分钟，所以单独一个入口，
+     * 不并进 {@link #run()}。
+     */
+    public Map<String, Object> negativeReport() {
+        List<Item> negatives = loadNegativeDataset();
+        List<Map<String, Object>> details = new ArrayList<>();
+        int rejected = 0;
+
+        for (Item item : negatives) {
+            HybridRetriever.PromptContext ctx = hybridRetriever.buildPromptContext(item.question());
+            RetrievalConfidence.Verdict verdict = confidence.judge(ctx);
+            if (verdict.lowConfidence()) {
+                rejected++;
+            }
+            Map<String, Object> d = new LinkedHashMap<>();
+            d.put("question", item.question());
+            d.put("category", item.category());
+            d.put("top1", round(verdict.top1()));
+            d.put("gap", round(verdict.gap()));
+            d.put("rejected", verdict.lowConfidence());
+            details.add(d);
+            log.info("[NEGATIVE] [{}/{}] {} -> {}", item.no(), negatives.size(),
+                    item.question(), verdict.lowConfidence() ? "拒答" : "放行（漏判）");
+        }
+
+        // 误杀检查：正样本全部有答案，被判成低置信度就是误杀
+        List<Item> positives = loadDataset();
+        int falseReject = 0;
+        List<String> falseRejectSamples = new ArrayList<>();
+        for (Item item : positives) {
+            HybridRetriever.PromptContext ctx = hybridRetriever.buildPromptContext(item.question());
+            if (confidence.judge(ctx).lowConfidence()) {
+                falseReject++;
+                if (falseRejectSamples.size() < 5) {
+                    falseRejectSamples.add(item.question());
+                }
+            }
+        }
+
+        double rejectRate = negatives.isEmpty() ? 0 : (double) rejected / negatives.size();
+        double falseRejectRate = positives.isEmpty() ? 0 : (double) falseReject / positives.size();
+
+        String conclusion;
+        if (falseRejectRate > 0.05) {
+            conclusion = "误杀率过高（>5%）：absolute-floor 太激进，把该答的问题也拒了，建议下调";
+        } else if (rejectRate < 0.6) {
+            conclusion = "拒答率偏低（<60%）：大量库外问题仍会把不相关片段交给模型";
+        } else {
+            conclusion = "健康：拒答率与误杀率都在合理区间";
+        }
+
+        Map<String, Object> report = new LinkedHashMap<>();
+        report.put("negativeTotal", negatives.size());
+        report.put("negativeRejected", rejected);
+        report.put("rejectRate", round(rejectRate));
+        report.put("positiveTotal", positives.size());
+        report.put("falseReject", falseReject);
+        report.put("falseRejectRate", round(falseRejectRate));
+        report.put("falseRejectSamples", falseRejectSamples);
+        report.put("conclusion", conclusion);
+        report.put("details", details);
+
+        log.info("[NEGATIVE] 拒答率 {}（{}/{}），误杀率 {}（{}/{}）",
+                round(rejectRate), rejected, negatives.size(),
+                round(falseRejectRate), falseReject, positives.size());
         return report;
     }
 
