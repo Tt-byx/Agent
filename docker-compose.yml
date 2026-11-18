@@ -144,6 +144,9 @@ services:
       SCENIC_PG_PASSWORD: ${SCENIC_PG_PASSWORD:-postgres}
       # 知识库原始文档的容器内挂载点（对应 application.yml 的 scenic.upload.dir）
       SCENIC_UPLOAD_DIR: /data/scenic_uploads
+      # 2026-11-17：语义缓存灰度开关置 on（覆盖 application.yml 默认 off）。
+      # 实测数据见 docs/语义缓存实测报告-2026-11-17.md；回滚改回 off 即可。
+      CACHE_SEMANTIC_MODE: "on"
     volumes:
       # 把宿主机的知识库原始文档挂进容器，便于重建索引
       - D:/scenic_uploads:/data/scenic_uploads
