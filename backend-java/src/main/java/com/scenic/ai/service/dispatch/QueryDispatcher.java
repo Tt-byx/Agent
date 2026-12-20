@@ -21,10 +21,11 @@ import java.util.Set;
  *
  * <p>这条原则不是口号，它决定了下面每一个常量的取舍：
  * <ul>
- *   <li>{@link #SHOW_ENTITY} 里<b>没有</b>「梵宫」「灯光秀」—— 演出排期表
- *       （{@code ScenicTools.SHOW_SCHEDULE}）里只有九龙灌浴与吉祥颂。
- *       把「梵宫」放进来，「梵宫几点开门」就会命中「几点 + 梵宫」→ 去查演出时刻 →
- *       返回「没有找到『梵宫』的演出信息」。这是典型的错判：**答了一个没人问的问题**。</li>
+ *   <li>{@link #SHOW_ENTITY} 里<b>没有</b>「梵宫」「灯光秀」—— 场次源
+ *       （{@code resources/spot-schedule.yml} → {@code SpotScheduleService}）里
+ *       只有九龙灌浴与吉祥愿。把「梵宫」放进来，「梵宫几点开门」就会命中
+ *       「几点 + 梵宫」→ 去查演出时刻 → 返回「没有找到『梵宫』的演出信息」。
+ *       这是典型的错判：**答了一个没人问的问题**。</li>
  *   <li>{@link #KNOWN_CITIES} 必须与 {@code ScenicTools.CITY_COORDS} 完全一致。
  *       两边不一致时，「杭州天气」会被静默答成「无锡天气」—— 用户不会报错，
  *       只会觉得这个系统在胡说。</li>
@@ -66,10 +67,17 @@ public class QueryDispatcher {
      * 被判成 AGENT —— 这正是单测第 10 条抓出来的。
      */
     private static final List<String> SHOW_ENTITY =
-            List.of("演出", "表演", "场次", "开演", "九龙灌浴", "吉祥颂");
+            List.of("演出", "表演", "场次", "开演", "九龙灌浴", "吉祥愿", "吉祥颂");
 
-    /** 排期表里的具体演出名，用于抽取查询目标（顺序即优先级） */
-    private static final List<String> SHOW_NAMES = List.of("九龙灌浴", "吉祥颂");
+    /**
+     * 排期表里的具体演出名，用于抽取查询目标（顺序即优先级）。
+     *
+     * <p>2026-12-10 · 场次源改到 {@code spot-schedule.yml}（见 {@code SpotScheduleService}）后，
+     * 正式名是《吉祥愿》；《吉祥颂》已于 2026-01-20 起停演，但游客和模型都还在说旧名，
+     * 所以旧名保留在名单里 —— 分流到同一个工具，由工具回答「已停演、现在叫吉祥愿」。
+     * 删掉旧名会让「吉祥颂几点」掉回 AGENT 路径，多绕一圈还得不到更好的答案。
+     */
+    private static final List<String> SHOW_NAMES = List.of("九龙灌浴", "吉祥愿", "吉祥颂");
 
     /** 问「演出几点」但没点名时，默认答场次最多的那个 */
     private static final String DEFAULT_SHOW = "九龙灌浴";

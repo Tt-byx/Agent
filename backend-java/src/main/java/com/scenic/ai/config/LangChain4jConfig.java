@@ -42,6 +42,24 @@ public class LangChain4jConfig {
     @Value("${llm.temperature:0.7}")
     private Double temperature;
 
+    /**
+     * 推理档位（OpenAI 兼容的 reasoning_effort：low / medium / high / none）。
+     *
+     * <p>2026-12-11 新增，原因是实测出来的：本机网关的 flash 模型默认做长推理，
+     * 一个「订票 + 订餐 + 找厕所」的请求单步就要 60 秒，而其中工具总耗时不到 1 秒。
+     * 直接调网关对比同一句话：默认 17.2s（推理 token 288）、low 3.1s、none 3.1s（推理归零）。
+     *
+     * <p>默认 {@code low} 而不是 {@code none}：多工具场景保留一点推理，模型挑工具更稳；
+     * 置空字符串或改成 none 都是可选旋钮（见 application.yml 的说明）。
+     */
+    @Value("${llm.reasoning-effort:low}")
+    private String reasoningEffort;
+
+    /** 空值返回 null：builder 只在非 null 时才把档位写进请求体（空串会让网关 400） */
+    private String reasoningEffortOrNull() {
+        return reasoningEffort == null || reasoningEffort.isBlank() ? null : reasoningEffort;
+    }
+
     @Value("${llm.max-tokens:1024}")
     private Integer maxTokens;
 
@@ -225,6 +243,8 @@ public class LangChain4jConfig {
                         .modelName(chatModelName)
                         .temperature(temperature)
                         .maxTokens(maxTokens)
+                    // 2026-12-11 · 推理档位：本机网关 flash 默认长推理，单步实测 60s → low 档秒级
+                    .reasoningEffort(reasoningEffortOrNull())
                         .timeout(Duration.ofSeconds(timeoutSeconds))
                         // Wave 1：关闭内置「无差别重试」，改由 RetryPolicy 按错误类型分级重试
                         .maxRetries(0)
@@ -244,6 +264,8 @@ public class LangChain4jConfig {
                             .modelName(fallbackModel)
                             .temperature(temperature)
                             .maxTokens(maxTokens)
+                    // 2026-12-11 · 推理档位：本机网关 flash 默认长推理，单步实测 60s → low 档秒级
+                    .reasoningEffort(reasoningEffortOrNull())
                             .timeout(Duration.ofSeconds(timeoutSeconds))
                             .maxRetries(0)
                             .logRequests(false)
@@ -293,6 +315,8 @@ public class LangChain4jConfig {
                         .modelName(chatModelName)
                         .temperature(temperature)
                         .maxTokens(maxTokens)
+                    // 2026-12-11 · 推理档位：本机网关 flash 默认长推理，单步实测 60s → low 档秒级
+                    .reasoningEffort(reasoningEffortOrNull())
                         .timeout(Duration.ofSeconds(timeoutSeconds))
                         .logRequests(false)
                         .logResponses(false)
@@ -310,6 +334,8 @@ public class LangChain4jConfig {
                             .modelName(fallbackModel)
                             .temperature(temperature)
                             .maxTokens(maxTokens)
+                    // 2026-12-11 · 推理档位：本机网关 flash 默认长推理，单步实测 60s → low 档秒级
+                    .reasoningEffort(reasoningEffortOrNull())
                             .timeout(Duration.ofSeconds(timeoutSeconds))
                             .logRequests(false)
                             .logResponses(false)

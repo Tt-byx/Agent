@@ -28,7 +28,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * 文档正文提取 —— 对应 {@code backend-python/app/services/document_parser.py}。
+ * 文档正文提取 —— P3 阶段从 Python 后端的 {@code document_parser.py} 迁移而来。
  *
  * Python 侧只支持 docx / xlsx（没有 PDF，故此处也不引 PDFBox）；本实现额外支持 txt / md，
  * 因为赛题资料包里含纯文本说明文件。

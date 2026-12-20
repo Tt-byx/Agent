@@ -2,7 +2,6 @@ package com.scenic.ai.gateway.cache;
 
 import org.springframework.stereotype.Component;
 
-import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;

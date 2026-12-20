@@ -1,7 +1,6 @@
 package com.scenic.ai.exception;
 
 import com.scenic.ai.dto.Result;
-import com.scenic.ai.exception.RedisShortCircuitException;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
@@ -20,7 +19,6 @@ import org.springframework.web.bind.annotation.RestControllerAdvice;
 @Slf4j
 public class GlobalExceptionHandler {
 
-    /** 业务异常：按声明的状态码返回 */
     /**
      * Redis 短路 —— 服务降级。
      *

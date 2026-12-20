@@ -16,16 +16,8 @@ package com.scenic.ai.exception;
  */
 public class RedisShortCircuitException extends RuntimeException {
 
-    private final long recoverAfterMs;
-
-    public RedisShortCircuitException(String message, long recoverAfterMs) {
+    public RedisShortCircuitException(String message) {
         super(message);
-        this.recoverAfterMs = recoverAfterMs;
-    }
-
-    /** 距离短路窗口结束还有多久（毫秒），用于提示语 */
-    public long getRecoverAfterMs() {
-        return recoverAfterMs;
     }
 
     /**

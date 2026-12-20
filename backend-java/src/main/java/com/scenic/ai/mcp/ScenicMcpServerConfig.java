@@ -145,7 +145,7 @@ public class ScenicMcpServerConfig {
         Map<String, Object> schema = Map.of(
                 "type", "object",
                 "properties", Map.of(
-                        "showName", Map.of("type", "string", "description", "演出名称，可取：九龙灌浴 或 吉祥颂")
+                        "showName", Map.of("type", "string", "description", "演出名称，可取：九龙灌浴 或 吉祥愿")
                 ),
                 "required", List.of("showName")
         );

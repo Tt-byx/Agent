@@ -15,6 +15,10 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Lazy;
 import org.springframework.stereotype.Component;
 
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -174,6 +178,91 @@ public class LongTermMemory {
             RedisShortCircuitException.rethrowIf(e);   // 短路必须冒泡，不能被降级逻辑吞掉
             // 淘汰失败不影响读写：最坏是表偏大
             log.warn("长期记忆容量淘汰失败（不影响读写）: {}", e.getMessage());
+        }
+    }
+
+    // ─────────────────── 2026-12-10 · 读出口与删除（方案 §4.4） ───────────────────
+
+    /**
+     * 一条偏好的对外视图。
+     *
+     * @param id        向量主键（删除时用它定位条目）
+     * @param fact      偏好原文
+     * @param createdAt 写入时间，已格式化为 {@code yyyy-MM-dd HH:mm:ss}，便于前端直接显示
+     */
+    public record PreferenceItem(String id, String fact, String createdAt) {}
+
+    private static final DateTimeFormatter DISPLAY_TS =
+            DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+
+    /**
+     * 列出某个人记住的**全部**偏好，按写入时间倒序（最新在前）。
+     *
+     * <p><b>为什么不能复用 {@link #recall}：</b>recall 是按「与当前问题有多像」取 top-k，
+     * 而「我的」页要的是「这个人到底被记住了什么」—— 两者语义不同。用 recall 拼凑的话，
+     * 每次进页面拿到的列表都可能不一样（因为它依赖 query），用户会觉得记忆是随机的。
+     *
+     * <p>失败降级为空列表：偏好是增强能力，pgvector 挂了应该显示「还没有偏好」，
+     * 而不是让整个「我的」页 500。
+     */
+    public List<PreferenceItem> listAll(String memoryKey) {
+        if (memoryKey == null || memoryKey.isBlank()) {
+            return List.of();
+        }
+        List<PreferenceItem> items = new ArrayList<>();
+        try {
+            for (VectorStoreAdmin.StoredEntry entry : vectorStoreAdmin.listByMetadata(
+                    TABLE, KEY_MEMORY, memoryKey, KEY_CREATED_AT)) {
+                items.add(new PreferenceItem(entry.id(), entry.text(), displayTime(entry.createdAt())));
+            }
+        } catch (Exception e) {
+            RedisShortCircuitException.rethrowIf(e);   // 短路必须冒泡，不能被降级逻辑吞掉
+            log.warn("长期记忆列表读取失败（降级为空列表）: {}", e.getMessage());
+            return List.of();
+        }
+        return items;
+    }
+
+    /**
+     * 删除某个人自己的一条偏好。
+     *
+     * <p><b>归属校验在 SQL 里做</b>（{@code WHERE embedding_id = ? AND memory_key = ?}）：
+     * 「先查出来判断归属、再删」在两步之间有竞态，而且多一次往返；
+     * 一条 SQL 同时表达「是这条」和「是他的」，删不掉就是删不掉。
+     *
+     * @return 是否真的删掉了；id 不属于这个人 / 不存在 / 非法 id 都返回 false
+     */
+    public boolean delete(String memoryKey, String id) {
+        if (memoryKey == null || memoryKey.isBlank() || id == null || id.isBlank()) {
+            return false;
+        }
+        try {
+            boolean deleted = vectorStoreAdmin.deleteById(TABLE, KEY_MEMORY, memoryKey, id);
+            if (deleted) {
+                log.info("[MEMORY] 已删除偏好（key={}，id={}）", memoryKey, id);
+            } else {
+                log.info("[MEMORY] 未删除任何偏好（key={}，id={}）：条目不存在或不属于该身份",
+                        memoryKey, id);
+            }
+            return deleted;
+        } catch (Exception e) {
+            RedisShortCircuitException.rethrowIf(e);   // 短路必须冒泡，不能被降级逻辑吞掉
+            log.warn("长期记忆删除失败: {}", e.getMessage());
+            return false;
+        }
+    }
+
+    /** {@code created_at} 存的是 epoch 毫秒字符串；历史脏数据原样返回，总比丢掉时间好 */
+    private String displayTime(String epochMillis) {
+        if (epochMillis == null || epochMillis.isBlank()) {
+            return null;
+        }
+        try {
+            long millis = Long.parseLong(epochMillis.strip());
+            return LocalDateTime.ofInstant(Instant.ofEpochMilli(millis), ZoneId.systemDefault())
+                    .format(DISPLAY_TS);
+        } catch (NumberFormatException e) {
+            return epochMillis;
         }
     }
 

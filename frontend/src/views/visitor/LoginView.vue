@@ -1,6 +1,7 @@
 <script setup>
 import { ref, computed } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
+import { goTo } from '@/utils/nav'
 import { useUserStore } from '@/stores/user'
 import { ElMessage } from 'element-plus'
 
@@ -15,21 +16,24 @@ const loading = ref(false)
 const btnText = computed(() => isLogin.value ? '进入导览' : '创建账号')
 
 /**
- * 2026-11-03 修复：登录后要回到「被踢出来之前的页面」。
+ * 登录成功后去哪（2026-11-03 起读 ?redirect=，2026-12-11 补角色分流）。
  *
- * 原实现固定 `router.push('/chat')` —— 从 /admin/knowledge 被拦到登录页，
- * 登录成功后却落到对话页，用户得自己再点回去。request.js 明明已经拼好了
- * `?redirect=...`，但这里根本没读。
+ * <p>优先级：① `?redirect=`（后端 401 时 request.js 拼好的站内路径）优先；
+ * ② 没有来源页时**按角色分流** —— 管理员进 `/admin/dashboard`，游客进 `/chat`。
  *
- * 安全约束：只接受**站内绝对路径**（单个 / 开头）。
+ * <p>为什么要补 ②：以前兜底写死 `/chat`，管理员从 /login 登进来会落到游客对话页，
+ * 还得自己再点一次管理端，等于每次登录白走一步。
+ *
+ * <p>安全约束：只接受**站内绝对路径**（单个 / 开头）。
  * 否则 `?redirect=//evil.com` 会变成协议相对 URL，登录后被送到外部站点（开放重定向）。
  */
 function resolveRedirect() {
   const raw = route.query.redirect
-  if (typeof raw !== 'string' || !raw.startsWith('/') || raw.startsWith('//')) {
-    return '/chat'
+  if (typeof raw === 'string' && raw.startsWith('/') && !raw.startsWith('//')) {
+    return raw
   }
-  return raw
+  // loginUser 已经把用户写进 store，这里读得到角色
+  return userStore.user?.role === 'admin' ? '/admin/dashboard' : '/chat'
 }
 
 async function handleSubmit() {
@@ -47,7 +51,7 @@ async function handleSubmit() {
       await userStore.registerUser(form.value.username, form.value.password, form.value.nickname)
       ElMessage.success('注册成功')
     }
-    router.push(resolveRedirect())
+    goTo(router, resolveRedirect())
   } catch (err) {
     ElMessage.error(err.message || '操作失败')
   } finally {
@@ -63,7 +67,7 @@ function toggleMode() {
 
 <template>
   <div class="auth">
-    <!-- 氛围层：和首页同一套极淡光晕，保持全站一致 -->
+    <!-- 氛围层：和对话页同一套极淡光晕，保持全站一致 -->
     <div class="auth-atmosphere" aria-hidden="true"></div>
 
     <main class="auth-card">
@@ -120,7 +124,7 @@ function toggleMode() {
 
       <p class="auth-note">
         也可以
-        <button class="link" type="button" @click="router.push('/chat')">以游客身份直接对话</button>
+        <button class="link" type="button" @click="goTo(router, '/chat')">以游客身份直接对话</button>
       </p>
     </main>
   </div>
@@ -151,7 +155,7 @@ function toggleMode() {
   overflow: hidden;
 }
 
-/* 极淡光晕，和首页/对话页同一套语言；透明度压到 5% 以内，只是「有空气」 */
+/* 极淡光晕，和对话页同一套语言；透明度压到 5% 以内，只是「有空气」 */
 .auth-atmosphere {
   position: fixed;
   inset: 0;

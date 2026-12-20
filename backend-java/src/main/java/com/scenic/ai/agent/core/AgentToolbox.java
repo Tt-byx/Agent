@@ -1,9 +1,14 @@
 package com.scenic.ai.agent.core;
 
 import com.scenic.ai.agent.tools.DebugTools;
+import com.scenic.ai.agent.tools.DiningTools;
 import com.scenic.ai.agent.tools.KnowledgeTools;
 import com.scenic.ai.agent.tools.MemoryTools;
+import com.scenic.ai.agent.tools.NavigationTools;
+import com.scenic.ai.agent.tools.OrderTools;
 import com.scenic.ai.agent.tools.ScenicTools;
+import com.scenic.ai.agent.tools.TicketBookingTools;
+import com.scenic.ai.agent.tools.ToolCards;
 import com.scenic.ai.observability.AgentMetrics;
 import com.scenic.ai.gateway.route.RetryPolicy;
 import dev.langchain4j.agent.tool.ToolExecutionRequest;
@@ -67,8 +72,14 @@ import java.util.concurrent.atomic.AtomicInteger;
  *   观测              超时后线程还活了多久 → scenic.agent.tool.orphan_threads
  * </pre>
  *
- * **重试前提**：本项目工具都是「查询类且幂等」（查天气/算票价/查开放状态/检索知识库）。
- * 若将来加入下单、支付这类非幂等工具，必须单独标注禁止重试，否则会重复扣款。
+ * **重试前提**：原有工具都是「查询类且幂等」（查天气/算票价/查开放状态/检索知识库）。
+ * 下单、支付这类非幂等工具必须单独标注禁止重试，否则会重复扣款。
+ *
+ * <p><b>2026-12-08 · 演示升级后的写操作护栏：</b>
+ * 新增的门票/餐厅确认与取消工具属于写操作，已加入 {@link #NON_RETRYABLE_TOOLS}。
+ * 它们只允许「失败回灌给模型，由模型决定是否重新发起」，不允许工具层自动重试 ——
+ * 真实票务系统不接受「超时后无法确认是否出票」的盲目重试。Tool 自身用
+ * quoteId / holdId 做幂等，所以模型重新调用也不会重复下单。
  */
 @Component
 @Slf4j
@@ -76,6 +87,24 @@ public class AgentToolbox {
 
     private static final AtomicInteger THREAD_SEQ = new AtomicInteger();
     private static final AtomicInteger WATCHER_SEQ = new AtomicInteger();
+
+    /**
+     * 写操作工具：禁止工具层自动重试。
+     *
+     * <p>查询工具超时重试最多多查一次；写工具超时重试可能重复出票/重复占座。
+     * 这里的选择是「失败回灌给模型」，由模型结合上下文决定是否再次调用，
+     * 而 Tool 自身用 quoteId / holdId 做幂等，保证即使重调也只成功一次。
+     */
+    private static final java.util.Set<String> NON_RETRYABLE_TOOLS = java.util.Set.of(
+            "confirmTicketOrder", "cancelTicketOrder",
+            "confirmRestaurantReservation", "cancelRestaurantReservation");
+
+    /** 工具执行结果：text 进模型上下文，cardJson 直送前端（不经过模型）。 */
+    public record Outcome(String text, String cardJson) {
+        public boolean hasCard() {
+            return cardJson != null && !cardJson.isBlank();
+        }
+    }
 
     /**
      * 执行资源：所有派生工具箱（{@link #view} / {@link #withTools}）**共享同一套池**，
@@ -109,8 +138,15 @@ public class AgentToolbox {
     /** Spring 主工具箱：全部业务工具 */
     @org.springframework.beans.factory.annotation.Autowired
     public AgentToolbox(ScenicTools scenicTools,
+                        com.scenic.ai.agent.tools.TripPlanner planner,
                         KnowledgeTools knowledgeTools,
                         MemoryTools memoryTools,
+                        TicketBookingTools ticketBookingTools,
+                        DiningTools diningTools,
+                        NavigationTools navigationTools,
+                        OrderTools orderTools,
+                        com.scenic.ai.agent.tools.SecondaryTools secondaryTools,
+                        com.scenic.ai.agent.tools.SupportTools supportTools,
                         ObjectProvider<DebugTools> debugToolsProvider,
                         RetryPolicy retryPolicy,
                         AgentMetrics metrics,
@@ -124,7 +160,13 @@ public class AgentToolbox {
                         @Value("${agent.tool.pool.debug-core-size:1}") int debugCore,
                         @Value("${agent.tool.pool.debug-max-size:2}") int debugMax,
                         @Value("${agent.tool.pool.debug-queue-capacity:8}") int debugQueue) {
-        List<Object> toolObjects = new ArrayList<>(List.of(scenicTools, knowledgeTools, memoryTools));
+        List<Object> toolObjects = new ArrayList<>(List.of(
+                scenicTools, knowledgeTools, memoryTools,
+                ticketBookingTools, diningTools, navigationTools, orderTools,
+                // 2026-12-11：二消合单一码通（§6.3 S-01）与投诉/失物受理（§6.4）。
+                // 加在这两个位置是**有意的**：它们与门票/餐厅同属「能办事」的一类，
+                // 而按意图裁剪工具集时（ToolSelector）也是按这个分组来白名单的。
+                secondaryTools, supportTools, planner));
         // 故障注入工具仅在 agent.debug-tools.enabled=true 时存在
         DebugTools debugTools = debugToolsProvider.getIfAvailable();
         if (debugTools != null) {
@@ -288,8 +330,24 @@ public class AgentToolbox {
         return execute(request, memoryId, Long.MAX_VALUE);
     }
 
+    /** 兼容旧调用点：只取文本，丢弃卡片。 */
+    public String execute(ToolExecutionRequest request, String memoryId, long deadlineMillis) {
+        return executeDetailed(request, memoryId, deadlineMillis).text();
+    }
+
     /**
-     * 执行工具。
+     * 执行工具并拆出「给模型看的文本」与「给前端看的卡片」。
+     *
+     * <p>Tool 返回值约定见 {@link ToolCards}：自然语言 + CARD_JSON 信封。
+     * 信封在这里被拆掉，模型永远看不到 JSON，前端通过 SSE 单独收卡片。
+     */
+    public Outcome executeDetailed(ToolExecutionRequest request, String memoryId, long deadlineMillis) {
+        String raw = executeRaw(request, memoryId, deadlineMillis);
+        return new Outcome(ToolCards.textPart(raw), ToolCards.cardJsonPart(raw));
+    }
+
+    /**
+     * 执行工具（原始返回值）。
      *
      * @param deadlineMillis 整轮任务的绝对截止时刻（epoch ms），{@code Long.MAX_VALUE} 表示不限。
      *                       2026-11-09（缺陷 10）：这个参数是新增的 ——
@@ -304,7 +362,7 @@ public class AgentToolbox {
      *     <li>池满时**快速拒绝**（AbortPolicy），把「系统繁忙」回灌给模型，而不是让调用线程同步跑完。</li>
      *   </ul>
      */
-    public String execute(ToolExecutionRequest request, String memoryId, long deadlineMillis) {
+    private String executeRaw(ToolExecutionRequest request, String memoryId, long deadlineMillis) {
         Object owner = ownerByTool.get(request.name());
         if (owner == null) {
             String msg = "错误：不存在名为「" + request.name() + "」的工具。当前可用工具：" + toolNames;
@@ -367,7 +425,9 @@ public class AgentToolbox {
                 // ── 缺陷 11：把「超时不重试」变成显式策略，而不是隐式 return ──
                 // 默认 false 的理由：超时意味着**无法确认下游是否已产生副作用**，
                 // 重试会让延迟翻倍且可能重复执行。要重试必须显式打开开关。
-                boolean canRetry = res.retryOnTimeout()
+                boolean writeOperation = NON_RETRYABLE_TOOLS.contains(request.name());
+                boolean canRetry = !writeOperation
+                        && res.retryOnTimeout()
                         && attempt < res.toolMaxAttempts()
                         && remainingBudget(deadlineMillis) > 0;
                 if (canRetry && res.retryPolicy().backoff(attempt)) {
@@ -378,6 +438,12 @@ public class AgentToolbox {
                 if (!res.retryOnTimeout() && attempt < res.toolMaxAttempts()) {
                     log.info("[TOOL] {} 超时不重试（agent.tool.retry-on-timeout=false）："
                             + "无法确认下游是否已产生副作用，重试会翻倍延迟", request.name());
+                }
+                if (writeOperation) {
+                    return "工具「" + request.name() + "」执行超时（超过 " + timeoutMs
+                            + " 毫秒未返回）。这是写操作，系统不会自动重试；"
+                            + "请先调用 listMyOrders 查询是否已经生成订单/预约，"
+                            + "确认没有成功再重新发起，不要直接重复下单。";
                 }
                 return "工具「" + request.name() + "」执行失败：执行超时（超过 " + timeoutMs
                         + " 毫秒未返回）。请换用其它工具，或如实告知游客该信息暂时查询不到。";
@@ -390,7 +456,8 @@ public class AgentToolbox {
             } catch (ExecutionException e) {
                 Throwable cause = e.getCause() == null ? e : e.getCause();
                 String reason = rootMessage(cause);
-                boolean retriable = res.retryPolicy().isRetriable(cause);
+                boolean writeOperation = NON_RETRYABLE_TOOLS.contains(request.name());
+                boolean retriable = !writeOperation && res.retryPolicy().isRetriable(cause);
                 boolean hasNextAttempt = attempt < res.toolMaxAttempts();
 
                 if (retriable && hasNextAttempt && remainingBudget(deadlineMillis) > 0) {
@@ -404,6 +471,11 @@ public class AgentToolbox {
 
                 res.metrics().degrade("tool");
                 log.warn("工具 [{}] 执行失败（错误将回灌给模型自纠）: {}", request.name(), reason);
+                if (writeOperation) {
+                    return "工具「" + request.name() + "」执行失败：" + reason
+                            + "。这是写操作，系统没有自动重试。请先调用 listMyOrders 确认当前状态，"
+                            + "再把真实原因告诉游客；不要编造成功结果。";
+                }
                 return "工具「" + request.name() + "」执行失败：" + reason
                         + "。请据此调整：可以换用其他工具、调整参数重试，或者直接如实告知游客"
                         + "该信息暂时查询不到、并给出可行建议。不要编造结果。";

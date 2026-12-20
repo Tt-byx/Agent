@@ -71,7 +71,8 @@ class KnowledgeToolsConfidenceTest {
         // 实测「灵山大佛通高多少米」：0.992 0.969 0.968 0.933 0.903
         String result = ask(QUERY, ctx(true, 0.992, 0.969, 0.968, 0.933, 0.903));
 
-        assertThat(result).isEqualTo(CONTEXT);
+        assertThat(ToolCards.cardJsonPart(result)).contains("knowledge_sources", "灵山志").doesNotContain("片段");
+        assertThat(ToolCards.textPart(result)).isEqualTo(CONTEXT);
         assertThat(lowConfidenceCount()).isZero();
     }
 
@@ -94,7 +95,7 @@ class KnowledgeToolsConfidenceTest {
         // 给模型反而能答出「没有缆车，但有观光车」。
         String result = ask("灵山有缆车吗", ctx(true, 0.304, 0.208, 0.181, 0.154, 0.123));
 
-        assertThat(result).isEqualTo(CONTEXT);
+        assertThat(ToolCards.textPart(result)).isEqualTo(CONTEXT);
         assertThat(lowConfidenceCount()).isZero();
     }
 
@@ -104,7 +105,7 @@ class KnowledgeToolsConfidenceTest {
         // 实测「灵山梵宫有什么特色」：0.994 0.993 0.987 0.984 0.978
         String result = ask("灵山梵宫有什么特色", ctx(true, 0.994, 0.993, 0.987, 0.984, 0.978));
 
-        assertThat(result).isEqualTo(CONTEXT);
+        assertThat(ToolCards.textPart(result)).isEqualTo(CONTEXT);
     }
 
     // ─────────────────── 防线：不能拿不可比的分数做判断 ───────────────────
@@ -116,7 +117,7 @@ class KnowledgeToolsConfidenceTest {
         // 这些分数全部低于 0.35 且 gap 极小 → 每一次检索都会被拒答。
         String result = ask(QUERY, ctx(false, 0.0328, 0.0320, 0.0315, 0.0310, 0.0305));
 
-        assertThat(result).isEqualTo(CONTEXT);
+        assertThat(ToolCards.textPart(result)).isEqualTo(CONTEXT);
         assertThat(lowConfidenceCount()).isZero();
     }
 
@@ -128,7 +129,7 @@ class KnowledgeToolsConfidenceTest {
                 new AgentMetrics(registry));
         when(retriever.buildPromptContext(anyString())).thenReturn(ctx(true, 0.02, 0.01));
 
-        assertThat(off.searchKnowledgeBase(QUERY)).isEqualTo(CONTEXT);
+        assertThat(ToolCards.textPart(off.searchKnowledgeBase(QUERY))).isEqualTo(CONTEXT);
     }
 
     @Test
@@ -149,6 +150,6 @@ class KnowledgeToolsConfidenceTest {
         // 单条 0.02 → top1 低、gap=0 → 拒
         assertThat(ask(QUERY, ctx(true, 0.02))).contains("没有找到");
         // 单条 0.9 → 放行
-        assertThat(ask(QUERY, ctx(true, 0.9))).isEqualTo(CONTEXT);
+        assertThat(ToolCards.textPart(ask(QUERY, ctx(true, 0.9)))).isEqualTo(CONTEXT);
     }
 }

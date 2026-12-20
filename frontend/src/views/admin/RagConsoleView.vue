@@ -53,7 +53,6 @@ async function doProbe() {
 }
 
 // 探针返回可能是数组，也可能是含 chunks 的对象，统一成列表
-const probeList = ref([])
 function normalizeProbe(data) {
   if (Array.isArray(data)) return data
   if (data && Array.isArray(data.chunks)) return data.chunks

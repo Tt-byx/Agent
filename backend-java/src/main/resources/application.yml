@@ -1,4 +1,4 @@
-﻿server:
+server:
   port: 10086
   servlet:
     encoding:
@@ -21,6 +21,14 @@ spring:
       # 两个相对路径都试，兼容 `mvn spring-boot:run`（cwd=backend-java）与从仓库根启动
       - optional:file:./.env[.properties]
       - optional:file:../.env[.properties]
+      # 2026-12-10 · 景区演出场次的唯一数据源（方案 §3.4 §3.5）。
+      # 单独成文件而不是写进本文件：场次是运营数据，运营会直接改，
+      # 混在这份工程配置里既难找、也容易被顺手改坏。
+      # 通过 config.import 引入后可直接用 @ConfigurationProperties(prefix="spot") 绑定。
+      - classpath:spot-schedule.yml
+      # 2026-12-11 · 拍照识景的景点图谱（方案 §6.3 S-04）。与场次表同一套理由：
+      # 讲解词是运营内容，会随展陈调整而改，单独成文件才好改、才不容易被顺手改坏。
+      - classpath:vision-spots.yml
   datasource:
     # host 用变量以便容器内运行（docker compose 里服务名即主机名）
     url: jdbc:mysql://${SCENIC_MYSQL_HOST:localhost}:3306/scenic_ai?useUnicode=true&characterEncoding=UTF-8&serverTimezone=Asia/Shanghai&useSSL=false&allowPublicKeyRetrieval=true
@@ -87,6 +95,15 @@ llm:
   api-key: ${SCENIC_LLM_API_KEY:}
   chat-model: ${SCENIC_LLM_MODEL:deepseek-v4-pro}
   temperature: 0.7
+  # 2026-12-11 · 推理档位（reasoning_effort）。
+  #
+  # 本机 magpie 网关的 flash 模型默认会做长推理：实测同一个「订票+订餐+找厕所」请求，
+  # 不开档位要 17.2 秒（输出 246 token 里 288 个是推理 token），
+  # 设 low 后 3.1 秒、设 none 后 3.1 秒且推理 token 归零。
+  # 慢在推理而不是在工具：同一次请求里工具总耗时不到 1 秒，模型单步却要 60 秒。
+  # 所以这里默认 low —— 保留一点推理能力（工具选择更稳），又不让游客干等。
+  # 置空（reasoning-effort: ""）即退回网关默认档位；置 none 最快但多意图判断会变差。
+  reasoning-effort: ${SCENIC_LLM_REASONING_EFFORT:low}
   # deepseek-flash 会先输出推理 token（实测一次问答中推理占 85%）。
   # max-tokens 给小了会导致推理吃光额度、正式回答为空，故必须给足。
   max-tokens: 4096
@@ -338,6 +355,54 @@ agent:
   #   ⚠️ 快路径不写答案缓存（寒暄/天气会挤掉知识型答案），但会写短期记忆滑窗。
   dispatch:
     enabled: true
+  # 2026-12-11 · 按意图裁剪工具集（方案 §2.7 ③）。
+  #
+  # 27 个工具的 @Tool 描述 + 参数 schema 会随每次请求发给模型，实测约 2.4~3k token ——
+  # 模型还没开始思考就先读完一份「说明书」，既抬高首字延迟，也提高挑错工具的概率。
+  # 打开后：能判定意图的请求只带 5~7 个工具；命中多个意图或判不出意图时**退回全量**。
+  # 置 false 即回到「每轮都带全部工具」的原行为（一键回退）。
+  tool-routing:
+    enabled: ${AGENT_TOOL_ROUTING_ENABLED:true}
+
+# 2026-12-08 · 演示模式：订票 / 餐厅预约 / 导航
+#
+# gateway.mode=mock  → 使用内存 Mock 网关（默认，无需任何外部依赖）
+# gateway.mode=http  → 使用 integration.http 下的 HTTP 适配器，对接真实票务/餐饮/地图系统
+#                      需要同时配置三个 base-url，契约见 docs/外部系统对接说明.md
+demo:
+  gateway:
+    mode: ${DEMO_GATEWAY_MODE:mock}
+    ticket-base-url: ${DEMO_TICKET_BASE_URL:}
+    dining-base-url: ${DEMO_DINING_BASE_URL:}
+    navigation-base-url: ${DEMO_NAVIGATION_BASE_URL:}
+    timeout-ms: 8000
+    # 可选鉴权：默认放到 Authorization 头；也支持改成 X-Api-Key 等
+    api-key: ${DEMO_GATEWAY_API_KEY:}
+    api-key-header: ${DEMO_GATEWAY_API_KEY_HEADER:Authorization}
+  preview:
+    # 预览单有效期（分钟）：超过后必须重新生成，避免拿着旧价格下单
+    ttl-minutes: 15
+  # 2026-12-10 · demo 账号预置数据（方案 §8.5）
+  #
+  # 给 demo / demo123456 种一份「常客档案」：1 张已支付门票、1 条餐厅预约、
+  # 1 张已取消门票、1 张待支付门票（15 分钟倒计时，重启即刷新）+ 3 条长期偏好。
+  # 只写 user:{demoId} 这一个归属键，不碰任何真实游客；幂等：账号按存在性跳过、
+  # 订单按「名下是否已有」跳过、偏好靠语义去重。
+  # 置 false 可整体关闭（例如在真实游客环境里不希望有任何预置数据）。
+  seed:
+    enabled: ${DEMO_SEED_ENABLED:false}
+  # 2026-12-11 · 每日门票余票池（方案 §8.3 #4）。
+  #
+  # 真实景区是「日承载量」总量控制：卖完就卖完，页面上也能看到剩多少。
+  # 演示里用两个数模拟这个状态：
+  #   daily-capacity  当天总票量
+  #   presold-today   演示开场时「今天已经卖了多少」，让余票一开始就紧张，
+  #                   不必真的先卖 184 张。取消订单/支付超时会自动把票放回池子。
+  # 想演示「余票不足」：直接说「我要订 20 张」，超过剩余票量就会被拦下来。
+  # 注意：余票池是内存态，`docker compose restart app` 即重置。
+  ticket:
+    daily-capacity: ${DEMO_TICKET_DAILY_CAPACITY:200}
+    presold-today: ${DEMO_TICKET_PRESOLD_TODAY:184}
 
 # P8 · 记忆体系
 memory:
@@ -371,7 +436,9 @@ cache:
     #   shadow = 照常读写与校验，但**不返回命中结果**，只记日志和指标供盲评
     #   on     = 正常命中即返回
     # 默认 off：新能力默认关闭，验证通过后再逐级打开。
-    mode: off
+    # 必须加引号：YAML 会把裸 off 解析成布尔 false，@Value 拿到字符串 "false"，
+    # 启动日志会出现「无法识别的 mode（false）」。加引号后才是 mode=off。
+    mode: "off"
     # 命中阈值：语义相似度必须高于此值才进入「实体校验」环节。
     # 0.92 → 0.95：实体校验已经能挡住「句式同、实体不同」，阈值可以更专注于
     # 「是不是真的在问同一件事」。两个旋钮各管一段，不再让阈值一个人扛。

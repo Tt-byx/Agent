@@ -181,6 +181,22 @@ public class AgentLoop {
     }
 
     /**
+     * 用**指定的工具箱**跑一轮，系统提示词仍用内置人设（2026-12-11）。
+     *
+     * <p>用途只有一个：按意图裁剪工具集（{@link ToolSelector}）。
+     * 裁出来的子工具箱由调用方派生，循环本身不需要知道「为什么这套工具只有 6 个」——
+     * 它只需要照常跑 ReAct、照常回灌工具异常。这也是不把裁剪逻辑写进循环的原因：
+     * 「一次请求用哪套工具」属于路由决策，和「怎么跑循环」是两件事。
+     *
+     * <p>与 {@link #runWith} 的区别：那个方法要连提示词一起换（多 Agent 的 Supervisor 用它），
+     * 这里只换工具。两个方法分开写，是为了让调用点一眼看出「换的是什么」。
+     */
+    public Result runWithToolbox(String sessionId, String memoryKey, String userMessage,
+                                 AgentToolbox agentToolbox) {
+        return runWith(sessionId, memoryKey, userMessage, agentToolbox, baseSystemPrompt);
+    }
+
+    /**
      * P9 · 可注入工具箱与系统提示词的循环入口。
      * 多 Agent 编排时：Supervisor 传「只含委派工具」的工具箱，各专家传「按名单裁剪」的工具箱。
      */
@@ -215,7 +231,8 @@ public class AgentLoop {
         }
 
         // 未命中，现在才值得拼 system
-        String systemText = assembleSystem(systemPrompt, sessionId, preferences);
+        String systemText = withGuestWriteGuard(
+                assembleSystem(systemPrompt, sessionId, preferences), memoryKey);
         List<ChatMessage> messages = new ArrayList<>();
         messages.add(SystemMessage.from(systemText));
         // 剩余预算归零而不是留负数：system 本身超预算时（配置填得很小），
@@ -363,6 +380,33 @@ public class AgentLoop {
 
         default void onStepEnd(int step, boolean usedTools) {}
 
+        // 仅传递计数、耗时和工具名，不输出参数、用户记忆或模型上下文。
+        default void onExecution(java.util.Map<String, Object> event) {}
+
+        /**
+         * 2026-12-10 · 步结束，并带上这一步**实际调用过的工具名**。
+         *
+         * <p>为什么要多这个参数：前端原来只能显示「第 N 步：已调用工具」，
+         * 观众看不出 Agent 在干什么（是查门票、订餐厅还是算路线），
+         * 感知上就是「卡住了」。带上工具名之后，前端可以翻成
+         * 「已查询 3 项：门票价格 · 餐厅座位 · 步行距离」这样的摘要。
+         *
+         * <p>默认实现转调两参版本 —— 测试桩、后台任务等不关心 UI 的调用方不用改。
+         */
+        default void onStepEnd(int step, boolean usedTools, java.util.List<String> tools) {
+            onStepEnd(step, usedTools);
+        }
+
+        /**
+         * 工具产出的结构化卡片（JSON）。
+         *
+         * <p>默认空实现：测试桩、后台任务等不关心 UI 的调用方不用改。
+         * 卡片不进入模型上下文 —— AgentToolbox 已经把 CARD_JSON 信封拆掉，
+         * 模型只看到自然语言 observation。前端用它渲染订单/预约/地图卡片。
+         */
+        default void onToolResult(int step, String toolName, String cardJson) {
+        }
+
         void onDone(String answer);
 
         void onError(String message);
@@ -402,6 +446,12 @@ public class AgentLoop {
         return runStreamingWith(sessionId, memoryKey, question, toolbox, baseSystemPrompt, sink);
     }
 
+    /** 流式版本的工具箱覆盖（与 {@link #runWithToolbox} 对称，供按意图裁剪使用） */
+    public Result runStreamingWithToolbox(String sessionId, String memoryKey, String question,
+                                          AgentToolbox agentToolbox, StreamSink sink) {
+        return runStreamingWith(sessionId, memoryKey, question, agentToolbox, baseSystemPrompt, sink);
+    }
+
     /**
      * 带工具箱与 system prompt 覆盖的流式版本 —— 与 {@link #runWith} 对称，
      * 供多 Agent 的 Supervisor 使用（它的工具箱里只有一个委派工具，提示词也不同）。
@@ -437,13 +487,15 @@ public class AgentLoop {
             rememberTurn(sessionId, question, answer, false);
             // 缓存命中也以 token 事件下发：前端只维护一条渲染路径（收到 token 就追加），
             // 不必为「缓存命中」单独写分支。内容与 done 完全一致，只是少了逐字延迟。
+            sink.onExecution(java.util.Map.of("kind", "cache"));
             sink.onToken(0, answer);
             sink.onDone(answer);
             return new Result(answer, List.of(), 0, true, "CACHE_HIT");
         }
 
-        // 未命中，现在才拼 system
-        String systemText = assembleSystem(baseSystemPrompt, sessionId, preferences);
+        sink.onExecution(java.util.Map.of("kind", "selection", "total", this.toolbox.size(), "selected", toolbox.size()));
+        String systemText = withGuestWriteGuard(
+                assembleSystem(baseSystemPrompt, sessionId, preferences), memoryKey);
 
         // 与同步路径同一套三段式（见 runWith）：改了这里必须同步改那里，
         // 否则流式与非流式看到的历史结构不一致，同一个问题两条路径答得不一样。
@@ -532,6 +584,14 @@ public class AgentLoop {
             metrics.agentStep(step, "model", System.currentTimeMillis() - modelStart);
 
             ChatResponse response = responseRef.get();
+            var modelEvent = new java.util.LinkedHashMap<String, Object>();
+            modelEvent.put("kind", "model");
+            modelEvent.put("step", step);
+            modelEvent.put("ms", System.currentTimeMillis() - modelStart);
+            if (response != null && response.tokenUsage() != null) {
+                modelEvent.put("tokens", response.tokenUsage().totalTokenCount());
+            }
+            sink.onExecution(modelEvent);
             AiMessage aiMessage = response == null ? null : response.aiMessage();
             if (aiMessage == null) {
                 metrics.runAborted();
@@ -551,7 +611,7 @@ public class AgentLoop {
                 // 同同步路径：判定全部收进 facade，这里只传本轮用到的工具名
                 answerCache.store(cacheCtx, answer,
                         trace.stream().map(Step::toolName).distinct().toList());
-                sink.onStepEnd(step, false);
+                sink.onStepEnd(step, false, java.util.List.of());
                 sink.onDone(answer);
                 log.info("[STREAM] Agent 收敛：共 {} 步、{} 次工具调用", step, trace.size());
                 return new Result(answer, trace, step, true, "CONVERGED");
@@ -562,6 +622,8 @@ public class AgentLoop {
 
             // 同同步路径：memoryKey 走 execute 的 memoryId 参数，不再用 ThreadLocal（D01）
             List<ToolExecutionRequest> requests = aiMessage.toolExecutionRequests();
+            // 2026-12-10：收集这一步实际执行过的工具名，随 onStepEnd 下发给前端做进度摘要
+            List<String> usedToolNames = new ArrayList<>();
             if (requests.size() > maxToolsPerStep) {
                 log.warn("[STREAM] 第 {} 步请求了 {} 个工具，超过单步上限 {}",
                         step, requests.size(), maxToolsPerStep);
@@ -588,12 +650,19 @@ public class AgentLoop {
                 }
 
                 metrics.toolCalled(request.name());
+                usedToolNames.add(request.name());
                 long toolStart = System.currentTimeMillis();
                 // 2026-11-09（缺陷 10）：与同步路径同一套 —— 每个工具执行前检查剩余预算。
                 // 流式路径更脆弱：sseExecutor 只有 8 条线程，一条被卡 60 秒就少 1/8 并发。
-                String observation = toolbox.execute(request, memoryKey, deadline);
+                //
+                // 2026-12-08：用 executeDetailed 拆出「模型文本」与「前端卡片」。
+                // 卡片不进入 messages —— 否则模型会看到 JSON 并可能在回答里复述。
+                AgentToolbox.Outcome outcome = toolbox.executeDetailed(request, memoryKey, deadline);
+                String observation = outcome.text();
                 metrics.agentStep(step, "tool", System.currentTimeMillis() - toolStart);
                 boolean failed = observation.contains("执行失败：");
+                sink.onExecution(java.util.Map.of("kind", "tool", "step", step, "name", request.name(),
+                        "ms", System.currentTimeMillis() - toolStart, "failed", failed));
                 if (failed) {
                     metrics.toolFailed(request.name());
                 }
@@ -601,8 +670,11 @@ public class AgentLoop {
                 CappedToolResult capped = capToolResult(observation, toolTokensUsed, request.name());
                 toolTokensUsed += capped.tokens();
                 messages.add(ToolExecutionResultMessage.from(request, capped.text()));
+                if (outcome.hasCard()) {
+                    sink.onToolResult(step, request.name(), outcome.cardJson());
+                }
             }
-            sink.onStepEnd(step, true);
+            sink.onStepEnd(step, true, usedToolNames);
         }
 
         log.warn("[STREAM] 达到最大步数 {}，触发强制收口", maxSteps);
@@ -645,6 +717,46 @@ public class AgentLoop {
         List<String> preferences = longTermMemory.recall(memoryKey, query);
         metrics.memoryRecalled(preferences.size());
         return preferences;
+    }
+
+    /**
+     * 游客态的工具闸门。
+     *
+     * <p><b>2026-12-10 收窄过一次：允许 preview，仍禁止 confirm/支付/取消。</b>
+     * 上一版是「游客一个写工具都不给用」，理由是预览单挂在 {@code guest-xxx} 身份上、
+     * 登录后按 {@code user:{id}} 确认会「归属不匹配」。代价是演示主线「一句话办三件事」
+     * 在游客态只出得了一张导航卡 —— 观众看不到 Agent 办事。
+     *
+     * <p>现在 {@code AuthController.login} 会把该游客名下的**未确认预览单**迁移到
+     * {@code user:{id}}（{@code DemoPreviewService.migrateOwner}），那条理由消失了。
+     * 于是闸门按「这一步有没有副作用」重划：
+     * <ul>
+     *   <li><b>放行</b> previewTicketOrder / previewRestaurantReservation —— 预览不产生订单、不扣款、不占库存；</li>
+     *   <li><b>禁止</b> confirm / pay / cancel / 查订单 —— 这些必须绑定真实账号，</li>
+     * </ul>
+     *
+     * <p>前端在卡片按钮上也有拦截（双保险），但真正不可绕过的这一层在后端 ——
+     * 模型可以被诱导，prompt 可以被越权，这里的判断不会。
+     *
+     * @param memoryKey 登录用户是 {@code user:{id}}，游客是 {@code guest-xxx} 或 null
+     */
+    private String withGuestWriteGuard(String systemText, String memoryKey) {
+        if (memoryKey != null && memoryKey.startsWith("user:")) {
+            return systemText;
+        }
+        String guard = """
+                【当前身份：游客（未登录）】
+                可以正常回答问路、景点、票价、演出时间、开放时间这类咨询。
+                1. 游客要订门票、预约餐厅时，**照常先调用 previewTicketOrder / previewRestaurantReservation
+                   生成预览卡**，然后告诉他「登录后点卡片上的确认就能出票」。
+                   不要因为没有登录就跳过预览 —— 单子会在登录时自动迁移到他的账号。
+                2. 禁止调用需要账号的工具：confirmTicketOrder、confirmRestaurantReservation、
+                   cancelTicketOrder、cancelRestaurantReservation、payOrder、listMyOrders、listUnpaidOrders。
+                   游客要求支付、取消或查订单时，回答一句：请先在底部「我的」里登录，登录后我马上帮你办。
+                3. 不要说「你得先登录我才办」这类把人挡在门外的话。
+
+                """;
+        return guard + systemText;
     }
 
     /**

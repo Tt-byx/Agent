@@ -1,11 +1,16 @@
 package com.scenic.ai.controller;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.scenic.ai.demo.DemoPreviewService;
 import com.scenic.ai.dto.Result;
+import com.scenic.ai.gateway.resilience.RateLimiter;
+import jakarta.servlet.http.HttpServletRequest;
+import org.springframework.beans.factory.annotation.Value;
 import com.scenic.ai.entity.User;
 import com.scenic.ai.mapper.UserMapper;
 import com.scenic.ai.security.AuthUser;
 import com.scenic.ai.security.CurrentUser;
+import com.scenic.ai.security.IdentityResolver;
 import com.scenic.ai.security.JwtService;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -45,12 +50,61 @@ public class AuthController {
     private JwtService jwtService;
 
     /**
+     * 2026-12-10 · 游客态生成的待确认单迁移（方案 §2.5）。
+     *
+     * <p>用 {@link IdentityResolver#parseVisitorId} 而不是 {@code memoryKey(null)}：
+     * 登录接口执行时**还没有登录态**（Spring Security 上下文里没有 principal），
+     * 只能从请求体里的 visitorToken 解析出游客 id。这也是唯一一处「客户端传了凭证、
+     * 但数据库里还没登录用户」的场景，所以必须显式走游客凭证校验而不是身份解析。
+     */
+    @Autowired
+    private IdentityResolver identityResolver;
+
+    @Autowired
+    private DemoPreviewService previewService;
+
+    @Autowired
+    private RateLimiter rateLimiter;
+
+    @Value("${demo.seed.enabled:false}")
+    private boolean seedEnabled;
+
+    @Value("${demo.gateway.mode:mock}")
+    private String gatewayMode;
+
+    /**
      * 2026-10-29（D06）· 占位哈希，用于「用户不存在」时做一次等价耗时的 BCrypt 比对。
      *
      * <p>必须是**合法**的 bcrypt 串：如果给个随便的字符串，{@code matches()} 会立刻返回 false，
      * 时间差又回来了，这个修复就白做了。启动时生成一次即可（约 100ms，单例只算一次）。
      */
     private final String dummyPasswordHash = new BCryptPasswordEncoder().encode("scenic-timing-dummy");
+
+    // 负数与自增账号分区。身份完全由服务端生成，不写入用户表。
+    @PostMapping("/trial")
+    public Result<Map<String, Object>> trial(@RequestBody Map<String, String> body, HttpServletRequest request) {
+        if (!"mock".equalsIgnoreCase(gatewayMode)) {
+            return Result.error(403, "当前环境未开放临时体验");
+        }
+        if (!rateLimiter.allow("trial:" + request.getRemoteAddr(), "ip")) {
+            return Result.error(429, "体验请求较多，请稍后再试");
+        }
+        User user = trialUser(UUID.randomUUID().getLeastSignificantBits() | Long.MIN_VALUE);
+        Map<String, Object> data = new HashMap<>();
+        data.put("token", jwtService.issueTrialToken(user.getId()));
+        data.put("user", toUserInfo(user));
+        data.put("migratedPreviews", migrateGuestPreviews(body.get("visitorToken"), user));
+        return Result.success(data);
+    }
+
+    private User trialUser(long id) {
+        User user = new User();
+        user.setId(id);
+        user.setUsername("trial");
+        user.setNickname("体验访客");
+        user.setRole("visitor");
+        return user;
+    }
 
     @PostMapping("/register")
     public Result<Map<String, Object>> register(@RequestBody Map<String, String> body) {
@@ -96,7 +150,9 @@ public class AuthController {
         user.setUpdatedAt(LocalDateTime.now());
         userMapper.insert(user);
 
-        return Result.success(tokenPayload(user));
+        // 新用户也可能是「先游客下单、再注册」的路径，同样要把他名下待确认的单子认领过来
+        int migratedPreviews = migrateGuestPreviews(body.get("visitorToken"), user);
+        return Result.success(tokenPayload(user, migratedPreviews));
     }
 
     @PostMapping("/login")
@@ -120,7 +176,8 @@ public class AuthController {
         if (user == null) {
             passwordEncoder.matches(password, dummyPasswordHash);
         }
-        if (user == null || !passwordMatchesAndMaybeUpgrade(password, user)) {
+        if (user == null || !passwordMatchesAndMaybeUpgrade(password, user)
+                || (!seedEnabled && "demo".equalsIgnoreCase(user.getUsername()) && "demo123456".equals(password))) {
             // 不区分「用户不存在」与「密码错误」，避免账号枚举
             return Result.error(401, "用户名或密码错误");
         }
@@ -128,7 +185,36 @@ public class AuthController {
             return Result.error(403, "账号已被禁用");
         }
 
-        return Result.success(tokenPayload(user));
+        // 2026-12-10 · 登录成功、签发 token 之前，把游客态名下的待确认单迁移到 user:{id}（方案 §2.5）。
+        // 不迁移的话，游客点「确认预订」→ 弹登录 → 登录成功后那张预览单会因为归属键变了
+        // 而被 DemoPreviewService.require 判定「无权操作」，演示脚本第 2 步就断在这里。
+        // 返回条数给前端：登录后可以直接续上刚才那个「确认」动作，不用游客再点一次。
+        int migratedPreviews = migrateGuestPreviews(body.get("visitorToken"), user);
+        return Result.success(tokenPayload(user, migratedPreviews));
+    }
+
+    /**
+     * 把游客名下的待确认单迁移到登录用户名下（方案 §2.5）。
+     *
+     * <p>只迁 {@code PREVIEW} 且未过期的：已下单的归属已由订单自己记录，
+     * 过期的迁过去也用不了。返回迁移条数，0 表示「本来就没有待确认单」——
+     * 这是常态，不该当成异常。
+     */
+    private int migrateGuestPreviews(String visitorToken, User user) {
+        if (visitorToken == null || visitorToken.isBlank() || user.getId() == null) {
+            return 0;
+        }
+        String guestKey = identityResolver.parseVisitorId(visitorToken);
+        if (guestKey == null || guestKey.isBlank()) {
+            // 凭证过期/被篡改：静默跳过。登录本身不该因为一个可选字段失败
+            log.info("[AUTH] 登录携带的 visitorToken 无效，跳过待确认单迁移");
+            return 0;
+        }
+        int migrated = previewService.migrateOwner(guestKey, "user:" + user.getId());
+        if (migrated > 0) {
+            log.info("[AUTH] 用户 {} 登录，已从 {} 迁移 {} 张待确认单", user.getId(), guestKey, migrated);
+        }
+        return migrated;
     }
 
     /** 当前登录用户信息（身份由 JWT 过滤链注入，不再手工解析请求头） */
@@ -138,7 +224,7 @@ public class AuthController {
         if (current == null) {
             return Result.error(401, "未登录");
         }
-        User user = userMapper.selectById(current.id());
+        User user = current.id() < 0 ? trialUser(current.id()) : userMapper.selectById(current.id());
         if (user == null) {
             return Result.error(404, "用户不存在");
         }
@@ -193,16 +279,18 @@ public class AuthController {
         return value.startsWith("$2a$") || value.startsWith("$2b$") || value.startsWith("$2y$");
     }
 
-    private Map<String, Object> tokenPayload(User user) {
+    private Map<String, Object> tokenPayload(User user, int migratedPreviews) {
         Map<String, Object> data = new HashMap<>();
         data.put("token", jwtService.issueUserToken(user.getId(), user.getUsername(), user.getRole()));
         data.put("user", toUserInfo(user));
+        // 前端据此判断「登录后要不要自动续上刚才那个确认动作」
+        data.put("migratedPreviews", migratedPreviews);
         return data;
     }
 
     private Map<String, Object> toUserInfo(User user) {
         Map<String, Object> info = new HashMap<>();
-        info.put("id", user.getId());
+        info.put("id", user.getId() < 0 ? user.getId().toString() : user.getId());
         info.put("username", user.getUsername());
         info.put("nickname", user.getNickname());
         info.put("role", user.getRole());

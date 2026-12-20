@@ -60,13 +60,6 @@ public class EntityVerifier {
     }
 
     /**
-     * @return true = 两个 query 说的是同一批实体，可以复用答案
-     */
-    public boolean isEquivalent(String query, String cachedQuery) {
-        return verify(query, cachedQuery).pass();
-    }
-
-    /**
      * 带拒绝原因的完整判定，供日志与指标使用。
      *
      * @param query       本轮用户问题

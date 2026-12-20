@@ -2,6 +2,8 @@ package com.scenic.ai.service.impl;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.scenic.ai.agent.core.AgentLoop;
+import com.scenic.ai.agent.core.AgentToolbox;
+import com.scenic.ai.agent.core.ToolSelector;
 import com.scenic.ai.agent.multi.MultiAgentOrchestrator;
 import com.scenic.ai.dto.ChatRequest;
 import com.scenic.ai.dto.ChatResponse;
@@ -56,6 +58,47 @@ public class ChatServiceImpl implements ChatService {
 
     @Autowired
     private ChatMessageMapper chatMessageMapper;
+
+    /**
+     * 按意图裁剪工具集（方案 §2.7 ③）。
+     *
+     * <p>两个依赖都标 {@code required = false}：单测里用 Mockito 的 {@code @InjectMocks}
+     * 手工装配这个类，缺依赖时应当**退化为全量工具**（改造前行为），
+     * 而不是让一个「优化项」变成测试与运行时的必填依赖。缺了就走 {@code agentLoop.run(...)}。
+     */
+    @Autowired(required = false)
+    private AgentToolbox agentToolbox;
+
+    @Autowired(required = false)
+    private ToolSelector toolSelector;
+
+    /**
+     * 给这一轮挑工具箱；返回 {@code null} 表示「不裁剪，用 AgentLoop 内置的全量工具箱」。
+     *
+     * <p>失败一律退回全量：裁剪是**优化**，不是**依赖** —— 和 {@code QueryDispatcher}
+     * 的快路径同一条原则。工具白名单算错时，最坏后果是「这轮多看了几份工具说明」，
+     * 而不是「游客要用的工具不见了」。
+     */
+    private AgentToolbox toolboxFor(String question) {
+        if (agentToolbox == null || toolSelector == null) {
+            return null;
+        }
+        try {
+            return toolSelector.select(question, agentToolbox).toolbox();
+        } catch (RuntimeException e) {
+            log.warn("[TOOL-PLAN] 裁剪工具集失败，退回全量：{}", e.getMessage());
+            return null;
+        }
+    }
+
+    /** 流式路径的「裁剪 → 跑循环」一步到位（与同步路径同一套退回逻辑） */
+    private AgentLoop.Result runStreamingRouted(String sessionId, String memoryKey, String question,
+                                                AgentLoop.StreamSink sink) {
+        AgentToolbox routed = toolboxFor(question);
+        return routed == null
+                ? agentLoop.runStreaming(sessionId, memoryKey, question, sink)
+                : agentLoop.runStreamingWithToolbox(sessionId, memoryKey, question, routed, sink);
+    }
 
     @Override
     public ChatResponse chat(ChatRequest request) {
@@ -112,6 +155,9 @@ public class ChatServiceImpl implements ChatService {
         userMsg.setContent(request.getMessage());
         userMsg.setSentiment(SentimentAnalyzer.analyze(request.getMessage()));
         chatMessageMapper.insert(userMsg);
+        // 2026-12-11 · 每轮都刷新会话的 updatedAt：侧边栏「历史会话」按它排序，
+        // 不刷的话聊了一小时的会话仍停在首次创建的时间，排在列表最后面。
+        touchConversation(conversationId);
 
         // 3. 分层分流（2026-11-14）：能确定路径的请求不交给模型决策。
         //
@@ -142,9 +188,19 @@ public class ChatServiceImpl implements ChatService {
             // 默认单 Agent（ReAct）；开启 agent.multi 后走 Supervisor 编排。
             // 走这条分支的可能是「分流判了 AGENT」，也可能是「快路径没成」——
             // 两种情况对用户是同一件事，所以不需要分开处理。
-            result = multiAgentOrchestrator.isEnabled()
-                    ? multiAgentOrchestrator.orchestrate(sessionId, memoryKey, request.getMessage())
-                    : agentLoop.run(sessionId, memoryKey, request.getMessage());
+            //
+            // 2026-12-11（方案 §2.7 ③）：单 Agent 路径先按意图裁剪工具集。
+            // 多 Agent 路径不走裁剪 —— Supervisor 的工具箱只有一个委派工具，
+            // 专家各自的白名单由 SpecialistRegistry 负责，那是另一套分工。
+            AgentToolbox routed = multiAgentOrchestrator.isEnabled()
+                    ? null : toolboxFor(request.getMessage());
+            if (multiAgentOrchestrator.isEnabled()) {
+                result = multiAgentOrchestrator.orchestrate(sessionId, memoryKey, request.getMessage());
+            } else if (routed != null) {
+                result = agentLoop.runWithToolbox(sessionId, memoryKey, request.getMessage(), routed);
+            } else {
+                result = agentLoop.run(sessionId, memoryKey, request.getMessage());
+            }
         }
         log.info("Agent 执行完成：{} 步、{} 次工具调用、收敛={}、终止原因={}",
                 result.stepCount(), result.toolCallCount(), result.converged(), result.stopReason());
@@ -222,6 +278,9 @@ public class ChatServiceImpl implements ChatService {
         userMsg.setContent(request.getMessage());
         userMsg.setSentiment(SentimentAnalyzer.analyze(request.getMessage()));
         chatMessageMapper.insert(userMsg);
+        // 2026-12-11 · 每轮都刷新会话的 updatedAt：侧边栏「历史会话」按它排序，
+        // 不刷的话聊了一小时的会话仍停在首次创建的时间，排在列表最后面。
+        touchConversation(conversationId);
 
         String memoryKey = resolveMemoryKey(request);
         // Wave 5 补漏：会话确定后立刻把 sessionId 下发给前端，
@@ -235,7 +294,7 @@ public class ChatServiceImpl implements ChatService {
         // 这类「两条路径只改了一条」的漏点，和 MODEL_ERROR 不落库那次是同一个成因。
         AgentLoop.Result result = multiAgentOrchestrator.isEnabled()
                 ? multiAgentOrchestrator.orchestrateStreaming(sessionId, memoryKey, request.getMessage(), sink)
-                : agentLoop.runStreaming(sessionId, memoryKey, request.getMessage(), sink);
+                : runStreamingRouted(sessionId, memoryKey, request.getMessage(), sink);
 
         ChatMessage aiMsg = new ChatMessage();
         aiMsg.setConversationId(conversationId);
@@ -257,6 +316,28 @@ public class ChatServiceImpl implements ChatService {
 
         log.info("[STREAM] 对话完成：{} 步、{} 次工具调用、收敛={}、终止原因={}",
                 result.stepCount(), result.toolCallCount(), result.converged(), result.stopReason());
+    }
+
+    /**
+     * 刷新会话的「最后活跃时间」。
+     *
+     * <p>侧边栏的历史会话按 {@code updatedAt} 倒序排（和豆包/DeepSeek 的会话列表同一个规则）。
+     * 只靠 createConversation 写入的那一次，聊得久的会话会一直沉在列表底部。
+     *
+     * <p>失败只记日志：这只是列表排序，不能因为它把一次正常对话打挂。
+     */
+    private void touchConversation(Long conversationId) {
+        if (conversationId == null) {
+            return;
+        }
+        try {
+            Conversation touch = new Conversation();
+            touch.setId(conversationId);
+            touch.setUpdatedAt(LocalDateTime.now());
+            conversationMapper.updateById(touch);
+        } catch (Exception e) {
+            log.warn("刷新会话时间失败 conversationId={}：{}", conversationId, e.getMessage());
+        }
     }
 
     private Long createConversation(String sessionId, String message, Long userId) {

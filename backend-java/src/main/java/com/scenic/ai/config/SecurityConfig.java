@@ -64,6 +64,29 @@ public class SecurityConfig {
                                 "/actuator/prometheus").permitAll()
                         // 游客可用：对话入口（另有 Redis 限流与隔离键校验保护）
                         .requestMatchers("/api/chat", "/api/chat/**").permitAll()
+                        // 2026-12-08 · 演示订单查询：按 visitorToken 隔离，只读
+                        // 2026-12-09 · 扩到 /api/demo/**：新增支付发起/回调/取消，
+                        // 全部靠「订单与支付单的 customerKey 归属校验」收口，不靠 URL 鉴权。
+                        // 这些接口本身就是演示用，生产接真实支付时必须改成需要登录。
+                        .requestMatchers("/api/demo/**").permitAll()
+                        // 2026-12-10 · 景区场次（方案 §3.4 §3.5）：公开信息，游客未登录也要能看
+                        .requestMatchers("/api/spot/**").permitAll()
+                        // 2026-12-10 · 长期偏好读接口（方案 §4.4）：入口放行，
+                        // 谁能读到什么由 IdentityResolver 解析出的 memoryKey 决定 ——
+                        // 没有身份时返回空列表（而不是 401），游客也能看自己的偏好
+                        .requestMatchers("/api/memory/**").permitAll()
+                        // 2026-12-11 · 服务端时间（方案 §8.3 #5）：任何页面都要能校对时钟，
+                        // 它本身不含任何身份信息，没有理由要求登录
+                        .requestMatchers("/api/time").permitAll()
+                        // 2026-12-11 · 拍照识景（方案 §6.3 S-04）：
+                        // 识别不落库、不涉及归属，游客未登录也要能用（拍完才谈得上「登录保存」）
+                        .requestMatchers("/api/vision/**").permitAll()
+                        // 2026-12-11 · H5 历史会话侧边栏的两个只读接口。
+                        // 为什么放行：游客打开侧边栏不该先吃一个 401（前端会把它误当「登录过期」），
+                        // 而「游客没有历史」这件事由 Controller 用 {needLogin:true} 表达，语义更准。
+                        // 只放行 GET 列表与 GET 单会话消息；重命名/删除/搜索仍然要求登录。
+                        .requestMatchers(HttpMethod.GET, "/api/conversations",
+                                "/api/conversations/*/messages").permitAll()
                         // 管理接口：必须管理员
                         .requestMatchers("/api/admin-ai/**", "/api/knowledge/**", "/api/rag/**",
                                 "/api/analytics/**", "/api/dashboard/**",

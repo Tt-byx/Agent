@@ -19,7 +19,7 @@ request.interceptors.request.use(
 )
 
 /**
- * 401 处理：清理本地登录态并跳转登录页。
+ * 401 处理：清掉本地登录态，再按「当前在哪个壳里」决定怎么提示。
  *
  * 为什么要集中处理：后端所有需要鉴权的接口在 token 过期/缺失时统一返回 401
  * （见后端 SecurityConfig 的 authenticationEntryPoint）。
@@ -45,6 +45,15 @@ function handleUnauthorized() {
   isRedirecting = true
   localStorage.removeItem('token')
   localStorage.removeItem('user')
+
+  // 移动端外壳（MobileLayout）会注册这个标记：它能就地弹登录面板，
+  // 比整页跳 /login 好得多 —— 跳页会把当前对话、正在看的卡片全刷掉。
+  if (window.__scenicAuthListenerActive) {
+    window.dispatchEvent(new CustomEvent('scenic:unauthorized'))
+    setTimeout(() => { isRedirecting = false }, 800)
+    return
+  }
+
   ElMessage.warning('登录已过期，请重新登录')
   const redirect = encodeURIComponent(window.location.pathname + window.location.search)
   setTimeout(() => {
@@ -78,10 +87,9 @@ request.interceptors.response.use(
       ElMessage.error(message || '当前账号无权访问该资源')
     } else if (status === 429) {
       ElMessage.warning(message || '操作太频繁，请稍后再试')
-    } else if (error.code === 'ECONNABORTED') {
-      ElMessage.error('请求超时，请稍后重试')
     } else if (!error.response) {
-      ElMessage.error('无法连接后端服务，请确认服务已启动')
+      error.message = error.code === 'ECONNABORTED' ? '连接超时，请稍后重试' : '连接不稳定，请稍后重试'
+      if (location.pathname.startsWith('/admin')) ElMessage.error(error.message)
     }
     return Promise.reject(error)
   }

@@ -66,6 +66,11 @@ public class JwtService {
         return build(visitorId, "guest", GUEST_ROLE, guestTtlSeconds);
     }
 
+    public String issueTrialToken(long id) {
+        if (id >= 0) throw new IllegalArgumentException("Expected a trial id");
+        return build(Long.toString(id), "trial", "visitor", Math.min(ttlSeconds, 86400L));
+    }
+
     private String build(String subject, String username, String role, long ttl) {
         Instant now = Instant.now();
         return Jwts.builder()

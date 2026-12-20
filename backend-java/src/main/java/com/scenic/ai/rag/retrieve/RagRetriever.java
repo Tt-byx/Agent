@@ -16,7 +16,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * 知识库检索 —— 对应 {@code backend-python/app/services/rag_service.py} 的 {@code retrieve_context}。
+ * 知识库检索 —— P3 阶段从 Python 后端的 {@code rag_service.py} 迁移而来。
  *
  * 与 Python 实现的差异：
  *   1. 阈值语义相反 —— ChromaDB 用 cosine distance（越小越相关，上限 0.7），

@@ -159,18 +159,6 @@ public class AgentMetrics {
     }
 
     /**
-     * 2026-11-04 · 语义缓存节省的成本（元）。
-     *
-     * <p>缓存命中时跳过整条 Agent 链路（检索+工具+模型），节省额按
-     * 「命中次数 × 单次平均模型成本」保守估算。这个指标是证明缓存价值的直接抓手。
-     */
-    public void cacheSaving(double cny) {
-        if (cny > 0) {
-            registry.counter("scenic.cache.saving", "unit", "cny").increment(cny);
-        }
-    }
-
-    /**
      * 2026-10-29（D33）· 流式路径的**估算** token（厂商不返回 usage 时的兜底）。
      *
      * <p>刻意用**独立的指标名**而不是给 {@code scenic.llm.tokens.*} 加标签：

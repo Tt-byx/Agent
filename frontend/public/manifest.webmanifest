@@ -1,0 +1,20 @@
+{
+  "name": "灵山随行 · 灵山胜境",
+  "short_name": "灵山导游",
+  "description": "订票、约餐厅、找路、问典故，说一句就行。",
+  "start_url": "/chat",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#FFFFFF",
+  "theme_color": "#FFFFFF",
+  "lang": "zh-CN",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

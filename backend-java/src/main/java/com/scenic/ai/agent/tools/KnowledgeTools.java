@@ -71,6 +71,9 @@ public class KnowledgeTools {
 
         log.info("[TOOL] search_knowledge_base(query={}) -> 检索 {} 条，注入 {} 条，{} token",
                 query, ctx.retrieved(), ctx.injected().size(), ctx.tokens());
-        return context;
+        var titles = ctx.injected().stream().map(chunk -> chunk.docTitle())
+                .filter(title -> title != null && !title.isBlank()).distinct().limit(6).toList();
+        return ToolCards.withCard(context, "knowledge_sources",
+                java.util.Map.of("titles", titles, "retrieved", ctx.retrieved(), "injected", ctx.injected().size()));
     }
 }

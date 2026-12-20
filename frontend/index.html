@@ -1,10 +1,23 @@
-﻿<!doctype html>
+<!doctype html>
 <html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>景区智能导览 Agent</title>
+    <!-- PWA：演示时「添加到主屏幕」后以 standalone 打开，地址栏消失、首屏占满。
+         安卓 Chrome 的地址栏占 ~170 物理像素（1200×2670 上），首屏被压掉一截，
+         而且地址栏里露出的调试参数会被观众看见。国内微信 X5 内核不触发安装，
+         所以 PWA 只作为**演示形态**，不作为主载体。 -->
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <!-- 2026-12-11 · 键盘：interactive-widget=resizes-content 让软键盘「压缩布局视口」
+         而不是浮在页面上层。配合 MobileLayout 里按 visualViewport 固定外壳高度，
+         输入框会贴着键盘上沿，底部 Tab 收起 —— 而不是被浏览器整体上推。 -->
+    <meta name="viewport"
+          content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content" />
+    <meta name="theme-color" content="#FFFFFF" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+    <title>灵山随行 · 灵山胜境</title>
 
     <!-- 展示字体：思源宋体（Noto Serif SC）。
          2026-11-03 记录：不再引 Google Fonts / 镜像 CDN。
@@ -13,9 +26,80 @@
          拉不动的远程字体，只会让首屏白等。直接用系统字体是这里最快的方案。
          如果换到没装思源宋体的机器，tokens.css 的字体栈会退到 Songti/SimSun，
          仍然是宋体气质，不会掉成黑体。 -->
+
+    <style>
+      /* 首屏骨架：内联在 HTML 里，JS 还没下载完就能先看到东西。
+         景区现场弱网时，这几行决定了用户觉得「打开了」还是「坏了」。
+         Vue 挂载到 #app 时会整块替换掉它，不需要手动移除。 */
+      /* overflow:hidden：外壳自己管滚动，文档层不允许再滚 ——
+         否则键盘弹起时浏览器会「滚动文档去露出输入框」，把底部 Tab 一起顶上来。 */
+      html, body { margin: 0; height: 100%; overflow: hidden; }
+      body {
+        background: #FFFFFF;
+        color: #2A3A32;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+                     "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+        -webkit-font-smoothing: antialiased;
+        overscroll-behavior-y: none;
+      }
+      #app { height: 100%; }
+      .boot-skeleton {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 14px;
+        height: 100%;
+        max-width: 480px;
+        margin: 0 auto;
+      }
+      .boot-mark {
+        width: 42px;
+        height: 42px;
+        border-radius: 13px;
+        background: rgba(31, 92, 67, 0.1);
+        color: #1F5C43;
+        display: grid;
+        place-items: center;
+      }
+      .boot-text {
+        font-size: 13px;
+        letter-spacing: 0.08em;
+        color: #7C8A83;
+      }
+      .boot-bar {
+        width: 96px;
+        height: 2px;
+        border-radius: 1px;
+        background: rgba(31, 92, 67, 0.14);
+        overflow: hidden;
+      }
+      .boot-bar::after {
+        content: "";
+        display: block;
+        width: 40%;
+        height: 100%;
+        background: #1F5C43;
+        animation: boot-slide 1.1s ease-in-out infinite;
+      }
+      @keyframes boot-slide {
+        0% { transform: translateX(-100%); }
+        100% { transform: translateX(260%); }
+      }
+    </style>
   </head>
   <body>
-    <div id="app"></div>
+    <div id="app">
+      <div class="boot-skeleton">
+        <div class="boot-mark">
+          <svg viewBox="0 0 32 32" width="22" height="22" fill="none">
+            <path d="M16 5 7.5 24h17L16 5Z" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" />
+          </svg>
+        </div>
+        <div class="boot-text">灵山随行 · 灵山胜境</div>
+        <div class="boot-bar"></div>
+      </div>
+    </div>
     <script type="module" src="/src/main.js"></script>
   </body>
 </html>

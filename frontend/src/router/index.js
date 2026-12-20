@@ -1,36 +1,49 @@
 import { createRouter, createWebHistory } from 'vue-router'
 
+/**
+ * 2026-12-09 · 游客端改成移动端单壳（底部四个 Tab）。
+ *
+ * 结构变化：
+ *   - `/` 直接 redirect 到 `/chat`：打开即对话，不再经过首页 hero；
+ *   - 对话 / 订单 / 景区 / 我的 四个页面共用 MobileLayout，底部 Tab 承载导航；
+ *   - **桌面游客端整体移除**：原来挂在 VisitorLayout 下的 Home 首页已删除，
+ *     桌面只保留 `/admin` 管理端；游客端在宽屏上就是限宽 480 居中的移动应用。
+ *   - `/login` 保留给管理端（桌面全页登录），游客的登录/注册走 AuthSheet 弹层，
+ *     不占用路由，因为弹层能在下单、支付被打断的原地继续，跳页会丢上下文。
+ */
 const routes = [
-  // ========== 游客端 ==========
+  { path: '/', redirect: '/chat' },
+  { path: '/map', redirect: {path:'/spot', query:{map:'2-3'}} },
   {
     path: '/',
-    component: () => import('@/components/layout/VisitorLayout.vue'),
+    component: () => import('@/components/layout/MobileLayout.vue'),
     children: [
-      {
-        path: '',
-        name: 'Home',
-        component: () => import('@/views/visitor/HomeView.vue'),
-      },
-      {
-        path: 'login',
-        name: 'Login',
-        component: () => import('@/views/visitor/LoginView.vue'),
-      },
       {
         path: 'chat',
         name: 'Chat',
         component: () => import('@/views/visitor/ChatView.vue'),
-        // 2026-11-03 修复：这里原来挂着 meta: { requiresAuth: true }，
-        // 导致游客点「开始对话」直接被守卫弹到登录页。
-        //
-        // 设计上游客本来就能对话：
-        //   - 后端 POST /api/chat 支持匿名，还有 POST /api/auth/guest 专门签发游客凭证
-        //   - 游客唯一缺的是「历史会话列表」（会话归属靠 user_id，游客没有）
-        //
-        // 所以登录应该是**可选项**，不是进对话页的前置条件。
-        // 需要登录的能力（历史会话、个人信息）在页面内部自己判断，不放在路由上。
+      },
+      {
+        path: 'orders',
+        name: 'Orders',
+        component: () => import('@/views/visitor/OrdersView.vue'),
+      },
+      {
+        path: 'spot',
+        name: 'Spot',
+        component: () => import('@/views/visitor/SpotView.vue'),
+      },
+      {
+        path: 'mine',
+        name: 'Mine',
+        component: () => import('@/views/visitor/MineView.vue'),
       },
     ],
+  },
+  {
+    path: '/login',
+    name: 'Login',
+    component: () => import('@/views/visitor/LoginView.vue'),
   },
   // ========== 管理后台 ==========
   {
@@ -102,11 +115,6 @@ const router = createRouter({
 router.beforeEach((to, from, next) => {
   const token = localStorage.getItem('token')
   const user = JSON.parse(localStorage.getItem('user') || 'null')
-
-  // 需要登录
-  if (to.meta.requiresAuth && !token) {
-    return next('/login')
-  }
 
   // 需要管理员权限（检查当前路由及其父级）
   const needsAdmin = to.matched.some(r => r.meta.requiresAdmin)

@@ -196,6 +196,101 @@ public class VectorStoreAdmin {
         return deleted;
     }
 
+    // ─────────────────────── 2026-12-10 · 长期记忆读出口（方案 §4.4） ───────────────────────
+
+    /**
+     * 一条落库记录（只读投影）。
+     *
+     * @param id        向量主键 {@code embedding_id}（uuid 字符串）
+     * @param text      原文（长期记忆里就是那条偏好）
+     * @param createdAt 时间字段原值（长期记忆存的是 epoch 毫秒字符串），可能为 null（历史数据）
+     */
+    public record StoredEntry(String id, String text, String createdAt) {}
+
+    /**
+     * 按 metadata 分组列出全部条目，按时间字段倒序。
+     *
+     * <p><b>为什么不用 {@code EmbeddingStore.search}：</b>检索是按**相似度**取 top-k，
+     * 而「我的偏好」页面要的是「这个人的全部偏好，最新的在前」——
+     * 传什么 query 都不对：传空字符串会得到一堆随机结果，传固定的「兴趣偏好」
+     * 又会让与这句话不像的偏好永远显示不出来。这是查询语义的问题，不是参数问题，
+     * 所以只能走这条直连通道（与 {@code countByMetadata} 是同一个理由）。
+     *
+     * <p><b>为什么按字符串排序而不是 {@code ::bigint}：</b>{@code created_at} 存的是
+     * 13 位 epoch 毫秒（定长），字典序等价于数值序；强转 bigint 遇到历史脏数据
+     * （非法值/NULL）会直接抛错，把「能看一部分」变成「一条都看不到」。
+     *
+     * <p>{@code key}/{@code timestampKey} 均为内部常量（非用户输入），拼接无注入风险，
+     * 与 {@link #deleteOldestByMetadata} 的处理保持一致。
+     */
+    public List<StoredEntry> listByMetadata(String tableName, String filterKey, String filterValue,
+                                           String timestampKey) {
+        List<StoredEntry> entries = new ArrayList<>();
+        try {
+            List<Map<String, Object>> rows = jdbcTemplate.queryForList(
+                    "SELECT embedding_id::text AS id, text AS text, metadata->>'" + timestampKey
+                            + "' AS ts FROM " + tableName
+                            + " WHERE metadata->>'" + filterKey + "' = ?"
+                            + " ORDER BY metadata->>'" + timestampKey + "' DESC NULLS LAST",
+                    filterValue);
+            for (Map<String, Object> row : rows) {
+                entries.add(new StoredEntry(
+                        row.get("id") == null ? null : String.valueOf(row.get("id")),
+                        row.get("text") == null ? "" : String.valueOf(row.get("text")),
+                        row.get("ts") == null ? null : String.valueOf(row.get("ts"))));
+            }
+        } catch (Exception e) {
+            RedisShortCircuitException.rethrowIf(e);   // 短路必须冒泡，不能被降级逻辑吞掉
+            // 记忆是「增强」不是「必需」：列表读不出来时返回空，让页面显示「还没有偏好」，
+            // 而不是把整个「我的」页打成 500
+            log.warn("[VECTOR-ADMIN] 按 metadata 列出 {} 失败（降级为空列表）: {}",
+                    tableName, e.getMessage());
+            return new ArrayList<>();
+        }
+        return entries;
+    }
+
+    /**
+     * 按向量主键删除**且**限定 metadata 分组。
+     *
+     * <p>第二个条件不是冗余的：只按 {@code embedding_id} 删，等于「知道 id 就能删别人的记忆」——
+     * 虽然 id 是 uuid 猜不到，但把归属校验交给 SQL 一次做完，比在 Java 层
+     * 「先查再删」（两次往返之间还有竞态）更可靠。
+     *
+     * @return 是否真的删掉了一条
+     */
+    public boolean deleteById(String tableName, String filterKey, String filterValue, String id) {
+        if (id == null || id.isBlank()) {
+            return false;
+        }
+        String key = id.strip();
+        if (!isUuid(key)) {
+            // embedding_id 是 uuid 列：非法值直接当「不存在」，
+            // 否则 PostgreSQL 会抛 invalid input syntax，把 400 变成 500
+            return false;
+        }
+        try {
+            int deleted = jdbcTemplate.update(
+                    "DELETE FROM " + tableName
+                            + " WHERE embedding_id = ?::uuid AND metadata->>'" + filterKey + "' = ?",
+                    key, filterValue);
+            return deleted > 0;
+        } catch (Exception e) {
+            RedisShortCircuitException.rethrowIf(e);   // 短路必须冒泡，不能被降级逻辑吞掉
+            log.warn("[VECTOR-ADMIN] 删除 {} 条目 {} 失败: {}", tableName, key, e.getMessage());
+            return false;
+        }
+    }
+
+    private boolean isUuid(String value) {
+        try {
+            java.util.UUID.fromString(value);
+            return true;
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
+    }
+
     @PreDestroy
     public void close() {
         if (dataSource != null && !dataSource.isClosed()) {

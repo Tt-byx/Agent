@@ -188,6 +188,7 @@ public class ChatController {
      *   meta    —— 首个事件，带 traceId（前端可记下来便于报障反查）
      *   session —— 会话标识（首次对话由服务端生成；前端须存下来供后续消息复用）
      *   step    —— 步骤边界（start / end，end 带 usedTools）
+     *   tool_result —— 工具产出的结构化卡片（订单/预约/导航图），直送前端、不进模型上下文
      *   token   —— **正式回答**的增量文本（推理增量已在服务端丢弃）
      *   discard —— 撤销某步已显示的文本（该步其实在调工具）
      *   done    —— 最终完整答案（前端可据此校验拼接结果）
@@ -263,6 +264,15 @@ public class ChatController {
                         }
 
                         @Override
+                        public void onExecution(java.util.Map<String, Object> event) {
+                            try {
+                                push(emitter, clientGone, "execution", objectMapper.writeValueAsString(event));
+                            } catch (com.fasterxml.jackson.core.JsonProcessingException e) {
+                                log.warn("无法序列化执行统计", e);
+                            }
+                        }
+
+                        @Override
                         public void onStepStart(int step) {
                             push(emitter, clientGone, "step",
                                     "{\"step\":" + step + ",\"phase\":\"start\"}");
@@ -282,6 +292,41 @@ public class ChatController {
                         public void onStepEnd(int step, boolean usedTools) {
                             push(emitter, clientGone, "step", "{\"step\":" + step
                                     + ",\"phase\":\"end\",\"usedTools\":" + usedTools + "}");
+                        }
+
+                        /**
+                         * 2026-12-10 · 步结束时把**这一步实际调用过的工具名**一起下发。
+                         *
+                         * <p>原来只发 usedTools=true/false，前端只能写「已调用工具」——
+                         * 观众看不出 Agent 在干什么，感知上就是「卡住了」。
+                         * 带上工具名后，前端可以翻成「已查询 3 项：门票价格 · 餐厅座位 · 步行距离」。
+                         */
+                        @Override
+                        public void onStepEnd(int step, boolean usedTools, java.util.List<String> tools) {
+                            StringBuilder arr = new StringBuilder("[");
+                            for (int i = 0; i < tools.size(); i++) {
+                                if (i > 0) {
+                                    arr.append(',');
+                                }
+                                arr.append(toJsonString(tools.get(i)));
+                            }
+                            arr.append(']');
+                            push(emitter, clientGone, "step", "{\"step\":" + step
+                                    + ",\"phase\":\"end\",\"usedTools\":" + usedTools
+                                    + ",\"tools\":" + arr + "}");
+                        }
+
+                        /**
+                         * 2026-12-08 · 工具卡片事件。
+                         *
+                         * <p>cardJson 已经是合法 JSON（由 ToolCards 序列化），这里直接拼进事件体；
+                         * toolName 是 @Tool 方法名，只含字母，不需要转义。
+                         * 卡片不进 messages，模型不会看到它，也就不会把 JSON 复述给游客。
+                         */
+                        @Override
+                        public void onToolResult(int step, String toolName, String cardJson) {
+                            push(emitter, clientGone, "tool_result", "{\"step\":" + step
+                                    + ",\"tool\":\"" + toolName + "\",\"card\":" + cardJson + "}");
                         }
 
                         @Override

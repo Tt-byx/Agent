@@ -100,17 +100,6 @@ public class HybridRetriever {
     }
 
     /**
-     * 对话链路入口：按 `rag.mode` 配置的模式检索并拼装上下文。
-     *
-     * <p>2026-11-09：改为委托 {@link #buildPromptContext} —— 这样「生产用的文本」
-     * 和「评测看的块」出自同一段代码，不会再出现「评测按 top-k=5 算、生产只注入 3 条」
-     * 的口径分裂（缺陷 2）。
-     */
-    public String retrieveContext(String query) {
-        return buildPromptContext(query).text();
-    }
-
-    /**
      * 一次检索的完整结果，供生产与评测共用。
      *
      * @param text      真正拼进提示词的文本
@@ -139,7 +128,12 @@ public class HybridRetriever {
      */
     public record RetrievalOutcome(List<RagRetriever.RetrievedChunk> chunks, boolean rerankApplied) {}
 
-    /** 按配置的默认模式构建提示词上下文 */
+    /**
+     * 对话链路入口：按 `rag.mode` 配置的模式检索并拼装提示词上下文。
+     *
+     * <p>2026-11-09：生产与评测共用这一个入口 —— 「生产用的文本」和「评测看的块」
+     * 出自同一段代码，不会再出现「评测按 top-k=5 算、生产只注入 3 条」的口径分裂（缺陷 2）。
+     */
     public PromptContext buildPromptContext(String query) {
         return buildPromptContext(query, defaultMode);
     }
@@ -148,7 +142,7 @@ public class HybridRetriever {
      * 构建提示词上下文（可指定模式）。
      *
      * <p><b>为什么要有这个入口</b>：评测原先调 {@code retrieve()} 拿 top-k=5 条自己算指标，
-     * 而生产调 {@code retrieveContext()} 只把预算内的 3 条拼进提示词。
+     * 而生产只把预算内的 3 条拼进提示词。
      * 于是 Recall@5=0.907 里有一截是「检索到了但模型看不到」的虚高部分。
      * 现在两边都走这里，指标算在「模型看到的内容」上，口径不会再漂。
      */

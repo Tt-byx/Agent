@@ -13,7 +13,7 @@ const VISITOR_KEY = 'scenic_visitor_id'
 const VISITOR_TOKEN_KEY = 'scenic_visitor_token'
 
 /** 生成一个 UUID v4（优先用浏览器原生 API，降级到随机串） */
-export function uuid() {
+function uuid() {
   if (typeof crypto !== 'undefined' && crypto.randomUUID) {
     return crypto.randomUUID()
   }

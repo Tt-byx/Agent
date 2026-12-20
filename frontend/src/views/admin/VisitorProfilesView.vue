@@ -9,7 +9,7 @@ function cssVar(name) {
   return getComputedStyle(document.documentElement).getPropertyValue(name).trim()
 }
 
-import { ref, onMounted, onUnmounted, nextTick, computed } from 'vue'
+import { ref, onMounted, onUnmounted, nextTick } from 'vue'
 import * as echarts from 'echarts'
 import { getVisitorProfiles } from '@/api/analytics'
 
@@ -55,11 +55,6 @@ function toggleExpand(userId) {
 
 function getVisitorById(userId) {
   return visitors.value.find(v => v.userId === userId)
-}
-
-function getTopTag(visitor) {
-  if (!visitor.tags || visitor.tags.length === 0) return '暂无'
-  return visitor.tags[0].name
 }
 
 function getTotalSentiment(visitor) {

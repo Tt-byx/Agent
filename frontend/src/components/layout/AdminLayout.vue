@@ -1,6 +1,14 @@
 <script setup>
-import { ref } from 'vue'
+import { getCurrentInstance, ref } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
+import { registerAdminElement } from '@/plugins/element-admin'
+
+// 2026-12-11 · 管理端专用组件在此注册（延后到 /admin 才加载）。
+// 位置选在 AdminLayout 的 setup：它是所有 admin 路由的父组件，
+// setup 一定先于子路由组件渲染，注册不会晚于使用。
+// 改前这些组件在 main.js 里同步注册，游客打开 H5 对话页也要先下载日期选择器与表格组件。
+const app = getCurrentInstance()?.appContext?.app
+registerAdminElement(app)
 
 const router = useRouter()
 const route = useRoute()

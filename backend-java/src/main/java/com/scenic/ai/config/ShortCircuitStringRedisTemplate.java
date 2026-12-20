@@ -52,7 +52,7 @@ public class ShortCircuitStringRedisTemplate extends StringRedisTemplate {
         long remain = until - System.currentTimeMillis();
         if (remain > 0) {
             throw new RedisShortCircuitException(
-                    "服务正在降级（依赖不可用），约 " + Math.max(1, remain / 1000) + " 秒后自动恢复", remain);
+                    "服务正在降级（依赖不可用），约 " + Math.max(1, remain / 1000) + " 秒后自动恢复");
         }
         openUntilMs.compareAndSet(until, 0);
     }
